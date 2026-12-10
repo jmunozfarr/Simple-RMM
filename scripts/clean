@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+readonly ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
+readonly NORMAL_PROJECT="remoteops-toolchain"
+readonly PROBE_PROJECT="remoteops-toolchain-reset-probe"
+readonly TOOLCHAIN_IMAGE="remoteops-toolchain:local"
+readonly ENV_FILE="${ROOT}/.env"
+readonly VOLUMES=(pnpm_store)
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+compose() {
+  env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_PATH_SEPARATOR \
+    -u LOCAL_UID -u LOCAL_GID \
+    REMOTEOPS_TOOLCHAIN_IMAGE="$TOOLCHAIN_IMAGE" \
+    docker compose --project-name "$project" --project-directory "$ROOT" \
+      --env-file "$ENV_FILE" -f "$ROOT/compose.yaml" "$@"
+}
+
+volume_identity() {
+  local logical volume
+  logical="$1"
+  volume="${project}_${logical}"
+  docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' "$volume"
+}
+
+verify_container() {
+  local container="$1" template running
+  template='{{ $labels := .Config.Labels }}{{ if and (eq (index $labels "com.docker.compose.project") "'"$project"'") (eq (index $labels "com.docker.compose.service") "toolchain") (eq (index $labels "io.remoteops.owner") "toolchain") (eq (index $labels "io.remoteops.component") "container-toolchain") }}{{ with index $labels "com.docker.compose.version" }}verified{{ end }}{{ end }}'
+  [[ "$(docker inspect --format "$template" "$container")" == 'verified' ]] || die "refusing to clean container with unexpected ownership labels: ${container}"
+  running="$(docker inspect --format '{{.State.Running}}' "$container")"
+  [[ "$running" == 'false' ]] || die "refusing to clean running toolchain container: ${container}"
+}
+
+[[ $# -eq 0 ]] || die 'clean accepts no arguments'
+[[ -f "$ENV_FILE" ]] || die 'missing .env; run ./scripts/dev config first'
+
+case "${REMOTEOPS_CLEAN_TARGET:-}" in
+  '') project="$NORMAL_PROJECT" ;;
+  probe) project="$PROBE_PROJECT" ;;
+  *) die 'REMOTEOPS_CLEAN_TARGET is internal and may only be the literal value probe' ;;
+esac
+
+compose config --quiet
+
+declare -A before=()
+for logical in "${VOLUMES[@]}"; do
+  volume="${project}_${logical}"
+  if docker volume inspect "$volume" >/dev/null 2>&1; then
+    before["$logical"]="$(docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' "$volume")"
+  fi
+done
+
+mapfile -t containers < <(docker ps --all --quiet --filter "label=com.docker.compose.project=${project}" --filter 'label=com.docker.compose.service=toolchain')
+verified_containers=()
+for container in "${containers[@]}"; do
+  [[ -n "$container" ]] || continue
+  verify_container "$container"
+  verified_containers+=("$container")
+done
+
+for container in "${verified_containers[@]}"; do docker rm "$container" >/dev/null; done
+
+for logical in "${!before[@]}"; do
+  volume="${project}_${logical}"
+  docker volume inspect "$volume" >/dev/null 2>&1 || die "cache volume disappeared during clean: ${logical}"
+  after="$(docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' "$volume")"
+  [[ "${before[$logical]}" == "$after" ]] || die "cache volume changed during clean: ${logical}"
+done
+
+printf 'Cleanup removed only stopped labeled toolchain containers; %s existing named cache volume(s) were preserved and no missing cache was created.\n' "${#before[@]}"

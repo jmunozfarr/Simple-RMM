@@ -1,0 +1,71 @@
+name: remoteops-infrastructure
+
+services:
+  postgres:
+    image: postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818
+    pull_policy: missing
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    stop_grace_period: 30s
+    environment:
+      POSTGRES_DB: remoteops
+      POSTGRES_USER: remoteops_local_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-bootstrap/password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    labels:
+      io.remoteops.owner: infrastructure
+      io.remoteops.component: postgres
+      io.remoteops.resource: postgres-container
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -q -h 127.0.0.1 -U remoteops_local_admin -d remoteops -t 3
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+    networks:
+      - database
+    volumes:
+      - type: volume
+        source: postgres_data
+        target: /var/lib/postgresql
+        read_only: false
+        volume:
+          nocopy: false
+      # ADR-011: the bootstrap password, read-only, from its labelled volume.
+      - type: volume
+        source: postgres_bootstrap
+        target: /run/secrets/postgres-bootstrap
+        read_only: true
+        volume:
+          nocopy: true
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=64m
+      - /run:mode=0755,noexec,nosuid,nodev,size=64m
+      - /var/run/postgresql:mode=1777,noexec,nosuid,nodev,size=64m
+
+volumes:
+  postgres_data:
+    labels:
+      io.remoteops.owner: infrastructure
+      io.remoteops.component: postgres
+      io.remoteops.resource: postgres-data
+      io.remoteops.postgres.image-baseline: 18.4-bookworm
+      io.remoteops.postgres.auth-baseline: tcp-scram-v1
+  # Created and labelled by scripts/infra; external, so Compose never removes it.
+  postgres_bootstrap:
+    external: true
+    name: ${REMOTEOPS_POSTGRES_SECRET_VOLUME:?The infrastructure dispatcher must provide the controlled PostgreSQL secret volume.}
+
+networks:
+  database:
+    name: ${REMOTEOPS_INFRA_DATABASE_NETWORK_NAME:?The infrastructure dispatcher must provide the controlled database network name.}
+    internal: true
+    labels:
+      io.remoteops.owner: infrastructure
+      io.remoteops.component: postgres
+      io.remoteops.resource: database-network

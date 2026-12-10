@@ -1,0 +1,1804 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# All host-side text processing must behave identically under any caller locale.
+export LC_ALL=C
+
+readonly ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+readonly TOOLCHAIN_COMPOSE_FILE="$ROOT/compose.yaml"
+readonly INTEGRATION_COMPOSE_FILE="$ROOT/compose.control-plane.yaml"
+readonly PRIVILEGED_INTEGRATION_COMPOSE_FILE="$ROOT/compose.control-plane-privileged.yaml"
+readonly HEARTBEAT_COMPOSE_FILE="$ROOT/compose.heartbeat.yaml"
+readonly DEVELOPMENT_COMPOSE_FILE="$ROOT/compose.development.yaml"
+readonly HEARTBEAT_CONTRACT_SETUP_COMPOSE_FILE="$ROOT/compose.heartbeat-contract-setup.yaml"
+readonly OPERATOR_AUTHENTICATION_COMPOSE_FILE="$ROOT/compose.operator-authentication.yaml"
+readonly DATABASE_COMPOSE_FILE="$ROOT/compose.database.yaml"
+readonly ENV_FILE="$ROOT/.env"
+readonly SECRET_VOLUME_HELPER="$ROOT/scripts/lib/secret-volume.sh"
+readonly CHECK_COMPOSE_HELPER="$ROOT/scripts/lib/check-compose.sh"
+readonly ACCOUNT_UID="$(id -u)"
+readonly ACCOUNT_GID="$(id -g)"
+readonly ACCOUNT_RECORD="$(getent passwd "$ACCOUNT_UID")"
+readonly ACCOUNT_HOME="$(awk -F: '{print $6}' <<<"$ACCOUNT_RECORD")"
+
+readonly TOOLCHAIN_PROJECT="remoteops-toolchain"
+readonly TOOLCHAIN_IMAGE="remoteops-toolchain:local"
+readonly SECRET_VOLUME_IMAGE="$TOOLCHAIN_IMAGE"
+readonly INTEGRATION_PROJECT="remoteops-control-plane"
+readonly PRIVILEGED_INTEGRATION_PROJECT="remoteops-control-plane-privileged"
+readonly HEARTBEAT_PROJECT="remoteops-heartbeat"
+readonly DEVELOPMENT_PROJECT="remoteops-development"
+readonly DEVELOPMENT_HOST_PORT=34443
+# ADR-008: the official Playwright image, pinned by digest, for the browser tests.
+readonly BROWSER_TEST_IMAGE="mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579"
+readonly BROWSER_TEST_RESULTS="$ROOT/apps/control-plane/browser-test-results"
+readonly -a CHECK_COMPOSE_IMAGES=("$TOOLCHAIN_IMAGE" "$BROWSER_TEST_IMAGE")
+readonly DATABASE_NETWORK="database"
+readonly DATABASE_PROJECT="remoteops-database"
+# ADR-011: the role passwords live in Docker volumes that
+# `./scripts/database provision` creates; containers mount them read-only.
+readonly RUNTIME_VOLUME="remoteops-secret-database-runtime"
+readonly RUNTIME_VOLUME_RESOURCE="database-runtime"
+readonly MIGRATOR_VOLUME="remoteops-secret-database-migrator"
+readonly MIGRATOR_VOLUME_RESOURCE="database-migrator"
+# ADR-011: the verifier pepper lives in a Docker volume.
+readonly PEPPER_VOLUME="remoteops-secret-device-verifier-pepper"
+readonly PEPPER_VOLUME_RESOURCE="device-verifier-pepper"
+readonly PEPPER_VOLUME_FILE="pepper-v1"
+readonly PEPPER_GENERATOR="node -e 'process.stdout.write(require(\"node:crypto\").randomBytes(32))'"
+# ADR-011: the heartbeat TLS bundle lives in two Docker volumes: the server
+# certificate and private key for the control plane, and the public CA for the
+# simulators.
+readonly TLS_SERVER_VOLUME="remoteops-secret-heartbeat-tls-server"
+readonly TLS_SERVER_VOLUME_RESOURCE="heartbeat-tls-server"
+readonly TLS_CA_VOLUME="remoteops-heartbeat-tls-ca"
+readonly TLS_CA_VOLUME_RESOURCE="heartbeat-tls-ca"
+readonly TLS_GENERATOR="$ROOT/tools/heartbeat-certificates/generate.sh"
+# ADR-011: the PostgreSQL bootstrap password, in the volume ./scripts/infra creates.
+readonly BOOTSTRAP_VOLUME="remoteops-secret-postgres-bootstrap"
+readonly BOOTSTRAP_VOLUME_RESOURCE="postgres-bootstrap"
+# ADR-011: the operator OIDC client secret, imported from standard input.
+readonly OPERATOR_OIDC_CLIENT_VOLUME="remoteops-secret-operator-oidc-client"
+readonly OPERATOR_OIDC_CLIENT_VOLUME_RESOURCE="operator-oidc-client"
+readonly OPERATOR_OIDC_CLIENT_VOLUME_FILE="client-secret"
+readonly HEARTBEAT_CONTRACT_PROJECT="remoteops-heartbeat-contract"
+readonly HEARTBEAT_CONTRACT_FIXTURE_ROOT="$ACCOUNT_HOME/.local/share/remoteops-heartbeat-contract"
+# ADR-009: the device load harness drives the pilot envelope's 1,000 devices.
+# Each credential record is a UUID, a dot, 43 base64url characters and a newline.
+readonly DEVICE_LOAD_DEVICE_COUNT=1000
+readonly DEVICE_LOAD_CREDENTIAL_RECORD_BYTES=81
+
+[[ "$ACCOUNT_UID" =~ ^[1-9][0-9]*$ && "$ACCOUNT_GID" =~ ^[1-9][0-9]*$ ]] || {
+  printf '%s\n' 'error: the invoking UID and GID must be positive decimal numeric IDs' >&2
+  exit 1
+}
+[[ "$ACCOUNT_HOME" == /* && -d "$ACCOUNT_HOME" && ! -L "$ACCOUNT_HOME" ]] || {
+  printf '%s\n' 'error: unable to derive a safe account home from the account database' >&2
+  exit 1
+}
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+[[ -f "$SECRET_VOLUME_HELPER" && ! -L "$SECRET_VOLUME_HELPER" ]] || die 'the secret volume helper is unavailable or unsafe'
+if ! source "$SECRET_VOLUME_HELPER" 2>/dev/null; then
+  die 'the secret volume helper is unavailable or unsafe'
+fi
+[[ -f "$CHECK_COMPOSE_HELPER" && ! -L "$CHECK_COMPOSE_HELPER" ]] || die 'the Compose check helper is unavailable or unsafe'
+if ! source "$CHECK_COMPOSE_HELPER" 2>/dev/null; then
+  die 'the Compose check helper is unavailable or unsafe'
+fi
+
+usage() {
+  printf '%s\n' 'usage: ./scripts/control-plane {config|provision-device-verifier-pepper|provision-heartbeat-certificates|rotate-heartbeat-certificates|ca-certificate|import-operator-oidc-client-secret|operator-authentication-config|heartbeat-contract|device-load|oidc-contract|lock|install|format|format-check|lint|static|typecheck|unit|integration|privileged-integration|build|test|development-start|development-stop|development-logs|development-simulate-device|development-demo|development-browser-test [chromium|firefox|webkit]|development-screenshots}'
+}
+
+runtime_prelude() {
+  printf '%s' 'umask 077; mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"; chmod 700 "$HOME" "$XDG_CONFIG_HOME"'
+}
+
+cache_guard() {
+  printf '%s' 'for cache in /pnpm-store; do owner="$(stat -c %u:%g "$cache")"; expected="$(id -u):$(id -g)"; if [ "$owner" != "$expected" ] || [ ! -w "$cache" ]; then echo "cache ownership mismatch at $cache ($owner; expected $expected). Run the documented toolchain recovery sequence before retrying." >&2; exit 1; fi; done'
+}
+
+toolchain_compose() {
+  env \
+    -u COMPOSE_FILE \
+    -u COMPOSE_PROJECT_NAME \
+    -u COMPOSE_PROFILES \
+    -u COMPOSE_PATH_SEPARATOR \
+    -u LOCAL_UID \
+    -u LOCAL_GID \
+    REMOTEOPS_TOOLCHAIN_IMAGE="$TOOLCHAIN_IMAGE" \
+    docker compose \
+      --project-name "$TOOLCHAIN_PROJECT" \
+      --project-directory "$ROOT" \
+      --env-file "$ENV_FILE" \
+      -f "$TOOLCHAIN_COMPOSE_FILE" \
+      "$@"
+}
+
+toolchain_run() {
+  local command="$1"
+  toolchain_compose run --rm --no-deps toolchain bash -ceu "$(runtime_prelude); $(cache_guard); ${command}"
+}
+
+# A role password belongs to the caller's UID and GID, the user of every
+# container that reads it, and is exactly 48 bytes at mode 0400.
+validate_role_password() {
+  local volume="$1" resource="$2" name="$3"
+
+  secret_volume_state "$volume" "$resource" || die "the ${name} credential is unavailable; run ./scripts/database provision"
+  secret_volume_file_is_expected "$volume" password "$ACCOUNT_UID" "$ACCOUNT_GID" 400 48 48 || die "the ${name} credential is unavailable or unsafe"
+}
+
+validate_runtime_secret() {
+  validate_role_password "$RUNTIME_VOLUME" "$RUNTIME_VOLUME_RESOURCE" runtime
+}
+
+validate_privileged_secrets() {
+  validate_runtime_secret
+  validate_role_password "$MIGRATOR_VOLUME" "$MIGRATOR_VOLUME_RESOURCE" migrator
+}
+
+# The pepper file belongs to the caller's UID and GID, the user of every
+# container that reads it, and is exactly 32 bytes at mode 0400.
+validate_device_verifier_pepper() {
+  local metadata
+
+  secret_volume_state "$PEPPER_VOLUME" "$PEPPER_VOLUME_RESOURCE" || die 'the verifier pepper is unavailable; run ./scripts/control-plane provision-device-verifier-pepper'
+  metadata="$(secret_volume_file_metadata "$PEPPER_VOLUME" "$PEPPER_VOLUME_FILE")" || die 'unable to inspect the verifier pepper volume'
+  [[ "$metadata" == "${ACCOUNT_UID}|${ACCOUNT_GID}|400|1|32|regular file" ]] || die 'the verifier pepper is unavailable or unsafe'
+}
+
+# Generates a pepper while the volume is empty; an existing pepper is never
+# replaced.
+provision_device_verifier_pepper() {
+  local result
+
+  secret_volume_ensure "$PEPPER_VOLUME" "$PEPPER_VOLUME_RESOURCE" || die 'the verifier pepper volume is unusable; inspect it before retrying'
+  result="$(secret_volume_publish "$PEPPER_VOLUME" "$PEPPER_VOLUME_FILE" generate "$ACCOUNT_UID" "$ACCOUNT_GID" 400 32 32 "$PEPPER_GENERATOR" </dev/null)" || die 'unable to provision the verifier pepper safely'
+  validate_device_verifier_pepper
+  case "$result" in
+    generated) printf '%s\n' 'Generated the verifier pepper in its Docker volume.' ;;
+    *) printf '%s\n' 'The verifier pepper is already in its Docker volume; it was not replaced.' ;;
+  esac
+}
+
+# Each file of the TLS bundle: volume|file|mode.
+heartbeat_tls_specifications() {
+  printf '%s\n' \
+    "${TLS_SERVER_VOLUME}|certificate|644" \
+    "${TLS_SERVER_VOLUME}|private-key|600" \
+    "${TLS_CA_VOLUME}|certificate|644"
+}
+
+# The in-container script that runs the certificate generator (read from
+# standard input) in a temporary directory and moves the new bundle into the
+# server volume (SECRET_DIR) and the CA volume (SECRET_CA_DIR). `provision`
+# never replaces a file; `rotate` replaces all three. It prints `present`,
+# `generated` or `rotated`.
+heartbeat_tls_publish_script() {
+  cat <<'EOF'
+set -Eeuo pipefail
+umask 077
+case "$TLS_MODE" in provision|rotate) ;; *) exit 1 ;; esac
+if [ "$TLS_MODE" = provision ]; then
+  for f in "$SECRET_DIR/certificate" "$SECRET_DIR/private-key" "$SECRET_CA_DIR/certificate"; do
+    if [ -e "$f" ] || [ -L "$f" ]; then echo present; exit 0; fi
+  done
+fi
+suffix="$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+work="$(mktemp -d)"
+ca_stage="$SECRET_CA_DIR/.certificate.$suffix"
+certificate_stage="$SECRET_DIR/.certificate.$suffix"
+key_stage="$SECRET_DIR/.private-key.$suffix"
+trap 'rm -rf -- "$work"; rm -f -- "$ca_stage" "$certificate_stage" "$key_stage"' EXIT
+cat >"$work/generate.sh"
+mkdir -- "$work/output"
+(cd "$work/output" && bash "$work/generate.sh")
+stage() {
+  (set -o noclobber; cat -- "$1" >"$2")
+  sync -- "$2"
+  chmod -- "$3" "$2"
+  chown -- "$TLS_UID:$TLS_GID" "$2"
+}
+stage "$work/output/ca-certificate" "$ca_stage" 644
+stage "$work/output/server-certificate" "$certificate_stage" 644
+stage "$work/output/server-private-key" "$key_stage" 600
+if [ "$TLS_MODE" = provision ]; then
+  mv -n -T -- "$key_stage" "$SECRET_DIR/private-key"
+  mv -n -T -- "$certificate_stage" "$SECRET_DIR/certificate"
+  mv -n -T -- "$ca_stage" "$SECRET_CA_DIR/certificate"
+  if [ -e "$key_stage" ] || [ -e "$certificate_stage" ] || [ -e "$ca_stage" ]; then exit 1; fi
+  result=generated
+else
+  mv -T -- "$ca_stage" "$SECRET_CA_DIR/certificate"
+  mv -T -- "$key_stage" "$SECRET_DIR/private-key"
+  mv -T -- "$certificate_stage" "$SECRET_DIR/certificate"
+  result=rotated
+fi
+sync -f -- "$SECRET_DIR"
+sync -f -- "$SECRET_CA_DIR"
+echo "$result"
+EOF
+}
+
+heartbeat_tls_generate() {
+  local mode="$1"
+
+  [[ -f "$TLS_GENERATOR" && ! -L "$TLS_GENERATOR" ]] || die 'the certificate generator is missing or unsafe'
+  secret_volume_run "${TLS_SERVER_VOLUME}:/secret ${TLS_CA_VOLUME}:/secret-ca" rw root "$(heartbeat_tls_publish_script)" \
+    --interactive --env SECRET_CA_DIR=/secret-ca --env "TLS_MODE=${mode}" \
+    --env "TLS_UID=${ACCOUNT_UID}" --env "TLS_GID=${ACCOUNT_GID}" <"$TLS_GENERATOR"
+}
+
+# The public expiry date of the server certificate.
+heartbeat_tls_expiry() {
+  local end
+
+  # shellcheck disable=SC2016
+  end="$(secret_volume_run "${TLS_SERVER_VOLUME}:/secret" ro root 'openssl x509 -noout -enddate -in "$SECRET_DIR/certificate"')" || return 1
+  [[ "$end" == notAfter=* ]] || return 1
+  printf '%s\n' "${end#notAfter=}"
+}
+
+heartbeat_tls_ensure_volumes() {
+  secret_volume_ensure "$TLS_SERVER_VOLUME" "$TLS_SERVER_VOLUME_RESOURCE" || die 'the heartbeat TLS server volume is unusable; inspect it before retrying'
+  secret_volume_ensure "$TLS_CA_VOLUME" "$TLS_CA_VOLUME_RESOURCE" || die 'the heartbeat TLS CA volume is unusable; inspect it before retrying'
+}
+
+# Every file belongs to the caller's UID and GID, with the generator's modes:
+# certificates are public (0644) and the private key is 0600. The heartbeat
+# simulator checks those exact modes.
+validate_heartbeat_certificates() {
+  local specification volume file mode
+  local -a specifications
+
+  secret_volume_state "$TLS_SERVER_VOLUME" "$TLS_SERVER_VOLUME_RESOURCE" && secret_volume_state "$TLS_CA_VOLUME" "$TLS_CA_VOLUME_RESOURCE" || die 'the heartbeat TLS bundle is unavailable; run ./scripts/control-plane provision-heartbeat-certificates'
+  mapfile -t specifications < <(heartbeat_tls_specifications)
+  for specification in "${specifications[@]}"; do
+    IFS='|' read -r volume file mode <<<"$specification"
+    secret_volume_file_is_expected "$volume" "$file" "$ACCOUNT_UID" "$ACCOUNT_GID" "$mode" 64 16384 || die 'the heartbeat TLS bundle is unavailable or unsafe'
+  done
+}
+
+# Generates a bundle while the volumes are empty; an existing bundle is never
+# replaced, and a partial one needs rotation.
+provision_heartbeat_certificates() {
+  local specification volume file mode metadata result absent=0 present=0
+  local -a specifications
+
+  heartbeat_tls_ensure_volumes
+  mapfile -t specifications < <(heartbeat_tls_specifications)
+  for specification in "${specifications[@]}"; do
+    IFS='|' read -r volume file mode <<<"$specification"
+    metadata="$(secret_volume_file_metadata "$volume" "$file")" || die 'unable to inspect the heartbeat TLS volumes'
+    if [[ "$metadata" == absent ]]; then ((absent += 1)); else ((present += 1)); fi
+  done
+  if (( absent == 0 )); then
+    result=present
+  elif (( present == 0 )); then
+    result="$(heartbeat_tls_generate provision)" || die 'unable to generate the heartbeat TLS bundle safely'
+  else
+    die 'the heartbeat TLS bundle is incomplete; run ./scripts/control-plane rotate-heartbeat-certificates'
+  fi
+  validate_heartbeat_certificates
+  case "$result" in
+    generated) printf '%s\n' 'Generated the heartbeat TLS bundle in its Docker volumes.' ;;
+    present) printf '%s\n' 'The heartbeat TLS bundle is already in its Docker volumes; it was not replaced.' ;;
+    *) die 'unexpected heartbeat TLS provisioning result' ;;
+  esac
+  printf 'The server certificate expires on %s. Renew it with ./scripts/control-plane rotate-heartbeat-certificates.\n' "$(heartbeat_tls_expiry || printf 'an unknown date')"
+}
+
+# Replaces the whole bundle with a new CA, server certificate and key.
+rotate_heartbeat_certificates() {
+  local result
+
+  heartbeat_tls_ensure_volumes
+  result="$(heartbeat_tls_generate rotate)" || die 'unable to rotate the heartbeat TLS bundle safely'
+  [[ "$result" == rotated ]] || die 'unexpected heartbeat TLS rotation result'
+  validate_heartbeat_certificates
+  printf 'Rotated the heartbeat TLS bundle. The new server certificate expires on %s.\n' "$(heartbeat_tls_expiry || printf 'an unknown date')"
+  printf '%s\n' 'Restart running stacks, for example ./scripts/dev up, and trust the new CA from ./scripts/control-plane ca-certificate.'
+}
+
+privileged_integration_compose() {
+  env -i \
+    PATH="$PATH" \
+    HOME="$ACCOUNT_HOME" \
+    REMOTEOPS_TOOLCHAIN_IMAGE="$TOOLCHAIN_IMAGE" \
+    REMOTEOPS_CONTROL_PLANE_TEST_UID="$ACCOUNT_UID" \
+    REMOTEOPS_CONTROL_PLANE_TEST_GID="$ACCOUNT_GID" \
+    REMOTEOPS_DATABASE_NETWORK_NAME="$DATABASE_NETWORK" \
+    docker compose \
+      --project-name "$PRIVILEGED_INTEGRATION_PROJECT" \
+      --project-directory "$ROOT" \
+      --env-file /dev/null \
+      -f "$PRIVILEGED_INTEGRATION_COMPOSE_FILE" \
+      "$@"
+}
+
+integration_compose() {
+  env -i \
+    PATH="$PATH" \
+    HOME="$ACCOUNT_HOME" \
+    REMOTEOPS_TOOLCHAIN_IMAGE="$TOOLCHAIN_IMAGE" \
+    REMOTEOPS_CONTROL_PLANE_TEST_UID="$ACCOUNT_UID" \
+    REMOTEOPS_CONTROL_PLANE_TEST_GID="$ACCOUNT_GID" \
+    REMOTEOPS_DATABASE_NETWORK_NAME="$DATABASE_NETWORK" \
+    docker compose \
+      --project-name "$INTEGRATION_PROJECT" \
+      --project-directory "$ROOT" \
+      --env-file /dev/null \
+      -f "$INTEGRATION_COMPOSE_FILE" \
+      "$@"
+}
+
+# Renders the heartbeat files for check_compose, with the placeholders that
+# tools/check-compose.mjs expects for what the contract creates in each run.
+heartbeat_compose_static() {
+  env -i \
+    PATH="$PATH" \
+    HOME="$ACCOUNT_HOME" \
+    REMOTEOPS_TOOLCHAIN_IMAGE="$TOOLCHAIN_IMAGE" \
+    REMOTEOPS_CONTROL_PLANE_UID="$ACCOUNT_UID" \
+    REMOTEOPS_CONTROL_PLANE_GID="$ACCOUNT_GID" \
+    REMOTEOPS_HEARTBEAT_DATABASE_NAME=placeholder_database \
+    REMOTEOPS_HEARTBEAT_CONTRACT_DEVICE_ID='' \
+    REMOTEOPS_HEARTBEAT_CONTRACT_FIXTURE_OUTPUT_DIRECTORY=/placeholder/output \
+    REMOTEOPS_DEVICE_VERIFIER_PEPPER_FILE=/placeholder/pepper \
+    REMOTEOPS_DEVICE_SIMULATOR_CREDENTIAL_FILE=/placeholder/credential \
+    REMOTEOPS_DATABASE_NETWORK_NAME="$DATABASE_NETWORK" \
+    REMOTEOPS_OPERATOR_EXTERNAL_ORIGIN="${REMOTEOPS_OPERATOR_EXTERNAL_ORIGIN:-placeholder}" \
+    REMOTEOPS_OPERATOR_OIDC_ISSUER="${REMOTEOPS_OPERATOR_OIDC_ISSUER:-placeholder}" \
+    REMOTEOPS_OPERATOR_OIDC_CLIENT_ID="${REMOTEOPS_OPERATOR_OIDC_CLIENT_ID:-placeholder}" \
+    REMOTEOPS_OPERATOR_OIDC_REQUIRED_MFA_ACR="${REMOTEOPS_OPERATOR_OIDC_REQUIRED_MFA_ACR:-placeholder}" \
+    docker compose \
+      --project-name "$HEARTBEAT_PROJECT" \
+      --project-directory "$ROOT" \
+      --env-file /dev/null \
+      -f "$HEARTBEAT_COMPOSE_FILE" \
+      "$@"
+}
+
+heartbeat_contract_setup_compose_static() {
+  heartbeat_compose_static -f "$HEARTBEAT_CONTRACT_SETUP_COMPOSE_FILE" "$@"
+}
+
+operator_authentication_compose_static() {
+  heartbeat_compose_static -f "$OPERATOR_AUTHENTICATION_COMPOSE_FILE" "$@"
+}
+
+HEARTBEAT_CONTRACT_COMPOSE_STARTED=false
+HEARTBEAT_CONTRACT_DATABASE=''
+HEARTBEAT_CONTRACT_DATABASE_CREATED=false
+HEARTBEAT_CONTRACT_DATABASE_OID=''
+HEARTBEAT_CONTRACT_FIXTURE_HOME=''
+HEARTBEAT_CONTRACT_FIXTURE_ROOT_ID=''
+HEARTBEAT_CONTRACT_FIXTURE_HOME_ID=''
+HEARTBEAT_CONTRACT_FIXTURE_LOCAL_ID=''
+HEARTBEAT_CONTRACT_FIXTURE_SHARE_ID=''
+HEARTBEAT_CONTRACT_FIXTURE_CONTROL_ROOT=''
+HEARTBEAT_CONTRACT_FIXTURE_CONTROL_ROOT_ID=''
+HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR=''
+HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR_ID=''
+HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE=''
+HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_ROOT=''
+HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_ROOT_ID=''
+HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR=''
+HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR_ID=''
+HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE=''
+HEARTBEAT_CONTRACT_FAILURE_MARKER=''
+HEARTBEAT_CONTRACT_TEMPORARY_FILES=()
+fixture_device_id=''
+fixture_organization_id=''
+fixture_user_id=''
+fixture_asset_id=''
+fixture_credential_id=''
+DEVICE_LOAD_ORGANIZATION_ID=''
+DEVICE_LOAD_HEARTBEATS_ATTEMPTED=''
+DEVICE_LOAD_HEARTBEATS_ACCEPTED=''
+DEVICE_LOAD_ACCEPTANCE=''
+DEVICE_LOAD_SERVER_HEARTBEATS=''
+
+# The bootstrap password belongs to the caller's UID and GID, the user of the
+# admin client, and is exactly 64 bytes at mode 0400.
+heartbeat_contract_validate_bootstrap_secret() {
+  secret_volume_state "$BOOTSTRAP_VOLUME" "$BOOTSTRAP_VOLUME_RESOURCE" || return 1
+  secret_volume_file_is_expected "$BOOTSTRAP_VOLUME" password "$ACCOUNT_UID" "$ACCOUNT_GID" 400 64 64
+}
+
+heartbeat_contract_database_client() {
+  local database="${1:-}"
+  shift || return 1
+
+  [[ "$database" == postgres || "$database" =~ ^remoteops_heartbeat_contract_[0-9]+_[0-9]+_[0-9]+$ ]] || return 1
+  env -i \
+    PATH="$PATH" \
+    HOME="$ACCOUNT_HOME" \
+    REMOTEOPS_DATABASE_CLIENT_UID="$ACCOUNT_UID" \
+    REMOTEOPS_DATABASE_CLIENT_GID="$ACCOUNT_GID" \
+    REMOTEOPS_DATABASE_NAME="$database" \
+    REMOTEOPS_DATABASE_NETWORK_NAME="$DATABASE_NETWORK" \
+    REMOTEOPS_DATABASE_USER=remoteops_local_admin \
+    REMOTEOPS_DATABASE_SECRET_FILE=/run/secrets/postgres-bootstrap/password \
+    docker compose \
+      --progress quiet \
+      --project-name "$DATABASE_PROJECT" \
+      --project-directory "$ROOT" \
+      --env-file /dev/null \
+      -f "$DATABASE_COMPOSE_FILE" \
+      run --rm --no-deps -T admin-client "$@"
+}
+
+heartbeat_contract_admin_scalar() {
+  local database="${1:-}" query="${2:-}"
+
+  [[ $# == 2 ]] || return 1
+  heartbeat_contract_database_client "$database" psql -X -w -Atq -v ON_ERROR_STOP=1 -c "$query"
+}
+
+heartbeat_contract_create_database() {
+  local existing
+
+  HEARTBEAT_CONTRACT_DATABASE="remoteops_heartbeat_contract_${BASHPID}_${RANDOM}_$(date +%s)"
+  [[ "$HEARTBEAT_CONTRACT_DATABASE" =~ ^remoteops_heartbeat_contract_[0-9]+_[0-9]+_[0-9]+$ && "${#HEARTBEAT_CONTRACT_DATABASE}" -le 63 ]] || return 1
+  existing="$(heartbeat_contract_admin_scalar postgres "SELECT count(*) FROM pg_database WHERE datname = '${HEARTBEAT_CONTRACT_DATABASE}'")" || return 1
+  [[ "$existing" == 0 ]] || return 1
+  heartbeat_contract_database_client postgres createdb --template=remoteops "$HEARTBEAT_CONTRACT_DATABASE" || return 1
+  HEARTBEAT_CONTRACT_DATABASE_CREATED=true
+  heartbeat_contract_capture_database_oid
+}
+
+heartbeat_contract_lookup_database_oid() {
+  local attempt=0 candidate
+
+  [[ "$HEARTBEAT_CONTRACT_DATABASE" =~ ^remoteops_heartbeat_contract_[0-9]+_[0-9]+_[0-9]+$ ]] || return 1
+  while (( attempt < 3 )); do
+    if candidate="$(heartbeat_contract_admin_scalar postgres "SELECT oid FROM pg_database WHERE datname = '${HEARTBEAT_CONTRACT_DATABASE}'")"; then
+      [[ -z "$candidate" || "$candidate" =~ ^[0-9]+$ ]] || return 1
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+    ((attempt += 1))
+  done
+  return 1
+}
+
+heartbeat_contract_capture_database_oid() {
+  local captured_oid
+
+  captured_oid="$(heartbeat_contract_lookup_database_oid)" || return 1
+  [[ "$captured_oid" =~ ^[0-9]+$ ]] || return 1
+  HEARTBEAT_CONTRACT_DATABASE_OID="$captured_oid"
+}
+
+heartbeat_contract_cleanup_database() {
+  local current_oid
+
+  [[ "$HEARTBEAT_CONTRACT_DATABASE_CREATED" == true ]] || return 0
+  [[ "$HEARTBEAT_CONTRACT_DATABASE" =~ ^remoteops_heartbeat_contract_[0-9]+_[0-9]+_[0-9]+$ ]] || return 1
+  if [[ ! "$HEARTBEAT_CONTRACT_DATABASE_OID" =~ ^[0-9]+$ ]]; then
+    heartbeat_contract_capture_database_oid || return 1
+  fi
+  current_oid="$(heartbeat_contract_lookup_database_oid)" || return 1
+  [[ "$current_oid" == "$HEARTBEAT_CONTRACT_DATABASE_OID" ]] || return 1
+  heartbeat_contract_database_client postgres dropdb --force "$HEARTBEAT_CONTRACT_DATABASE" || return 1
+  current_oid="$(heartbeat_contract_lookup_database_oid)" || return 1
+  [[ -z "$current_oid" ]] || return 1
+  HEARTBEAT_CONTRACT_DATABASE_CREATED=false
+  HEARTBEAT_CONTRACT_DATABASE=''
+  HEARTBEAT_CONTRACT_DATABASE_OID=''
+}
+
+heartbeat_contract_private_directory_is_safe() {
+  local path="${1:-}" expected_identity="${2:-}" metadata owner group mode identity
+
+  [[ $# == 2 && -d "$path" && ! -L "$path" ]] || return 1
+  metadata="$(stat --format '%u|%g|%a|%d:%i' -- "$path" 2>/dev/null)" || return 1
+  IFS='|' read -r owner group mode identity <<<"$metadata"
+  [[ "$owner" == "$ACCOUNT_UID" && "$group" == "$ACCOUNT_GID" && "$mode" == 700 && "$identity" == "$expected_identity" ]]
+}
+
+heartbeat_contract_create_private_directory() {
+  local path="${1:-}" metadata owner group mode identity
+
+  [[ $# == 1 && "$path" == "$HEARTBEAT_CONTRACT_FIXTURE_ROOT"* && ! -e "$path" && ! -L "$path" ]] || return 1
+  (umask 077; mkdir --mode=0700 -- "$path") || return 1
+  metadata="$(stat --format '%u|%g|%a|%d:%i' -- "$path" 2>/dev/null)" || return 1
+  IFS='|' read -r owner group mode identity <<<"$metadata"
+  [[ "$owner" == "$ACCOUNT_UID" && "$group" == "$ACCOUNT_GID" && "$mode" == 700 && "$identity" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  printf '%s\n' "$identity"
+}
+
+heartbeat_contract_prepare_fixture() {
+  local fixture_local fixture_share
+
+  [[ ! -e "$HEARTBEAT_CONTRACT_FIXTURE_ROOT" && ! -L "$HEARTBEAT_CONTRACT_FIXTURE_ROOT" ]] || return 1
+  [[ -d "$ACCOUNT_HOME/.local/share" && ! -L "$ACCOUNT_HOME/.local/share" ]] || return 1
+  HEARTBEAT_CONTRACT_FIXTURE_ROOT_ID="$(heartbeat_contract_create_private_directory "$HEARTBEAT_CONTRACT_FIXTURE_ROOT")" || return 1
+  HEARTBEAT_CONTRACT_FIXTURE_HOME="$HEARTBEAT_CONTRACT_FIXTURE_ROOT/home"
+  HEARTBEAT_CONTRACT_FIXTURE_HOME_ID="$(heartbeat_contract_create_private_directory "$HEARTBEAT_CONTRACT_FIXTURE_HOME")" || return 1
+  fixture_local="$HEARTBEAT_CONTRACT_FIXTURE_HOME/.local"
+  HEARTBEAT_CONTRACT_FIXTURE_LOCAL_ID="$(heartbeat_contract_create_private_directory "$fixture_local")" || return 1
+  fixture_share="$fixture_local/share"
+  HEARTBEAT_CONTRACT_FIXTURE_SHARE_ID="$(heartbeat_contract_create_private_directory "$fixture_share")" || return 1
+
+  HEARTBEAT_CONTRACT_FIXTURE_CONTROL_ROOT="$fixture_share/remoteops-control-plane"
+  HEARTBEAT_CONTRACT_FIXTURE_CONTROL_ROOT_ID="$(heartbeat_contract_create_private_directory "$HEARTBEAT_CONTRACT_FIXTURE_CONTROL_ROOT")" || return 1
+  HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR="$HEARTBEAT_CONTRACT_FIXTURE_CONTROL_ROOT/secrets"
+  HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR_ID="$(heartbeat_contract_create_private_directory "$HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR")" || return 1
+  HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE="$HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR/device-verifier-pepper-v1"
+
+  HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_ROOT="$fixture_share/remoteops-device-simulator"
+  HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_ROOT_ID="$(heartbeat_contract_create_private_directory "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_ROOT")" || return 1
+  HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR="$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_ROOT/secrets"
+  HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR_ID="$(heartbeat_contract_create_private_directory "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR")" || return 1
+  HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE="$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR/device-credential"
+}
+
+# The fixture setup writes exactly one credential record into the contract's
+# own private directory; the simulator validates the record itself.
+heartbeat_contract_validate_fixture_credential() {
+  local metadata owner group mode links size
+
+  heartbeat_contract_private_directory_is_safe "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR" "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR_ID" || return 1
+  [[ "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" == "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR/device-credential" ]] || return 1
+  (
+    shopt -s dotglob nullglob
+    local -a entries=("$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR"/*)
+    [[ "${#entries[@]}" == 1 && "${entries[0]}" == "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" ]]
+  ) || return 1
+  [[ -f "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" && ! -L "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" ]] || return 1
+  metadata="$(stat --format '%u|%g|%a|%h|%s' -- "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" 2>/dev/null)" || return 1
+  IFS='|' read -r owner group mode links size <<<"$metadata"
+  [[ "$owner" == "$ACCOUNT_UID" && "$group" == "$ACCOUNT_GID" && "$mode" == 600 && "$links" == 1 && "$size" =~ ^[0-9]+$ ]] || return 1
+  (( size >= 80 && size <= 208 ))
+}
+
+heartbeat_contract_generate_fixture_pepper() {
+  toolchain_run "node -e 'process.stdout.write(require(\"node:crypto\").randomBytes(32))'" 2>/dev/null
+}
+
+# The contract's own pepper for its disposable database, written once into the
+# private directory the contract just created.
+heartbeat_contract_publish_fixture_pepper() {
+  local metadata owner group mode links size
+
+  heartbeat_contract_private_directory_is_safe "$HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR" "$HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR_ID" || return 1
+  [[ "$HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE" == "$HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR/device-verifier-pepper-v1" ]] || return 1
+  [[ ! -e "$HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE" && ! -L "$HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE" ]] || return 1
+  (umask 077; set -o noclobber; heartbeat_contract_generate_fixture_pepper >"$HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE") || return 1
+  [[ -f "$HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE" && ! -L "$HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE" ]] || return 1
+  metadata="$(stat --format '%u|%g|%a|%h|%s' -- "$HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE" 2>/dev/null)" || return 1
+  IFS='|' read -r owner group mode links size <<<"$metadata"
+  [[ "$owner" == "$ACCOUNT_UID" && "$group" == "$ACCOUNT_GID" && "$mode" == 600 && "$links" == 1 && "$size" == 32 ]]
+}
+
+heartbeat_contract_remove_exact_file() {
+  local path="${1:-}" parent="${2:-}" expected_mode="${3:-}" metadata owner group mode links identity stable_identity canonical_parent canonical_path
+
+  [[ $# == 3 ]] || return 1
+  [[ -e "$path" || -L "$path" ]] || return 0
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  canonical_parent="$(realpath -e -- "$parent" 2>/dev/null)" || return 1
+  canonical_path="$(realpath -e -- "$path" 2>/dev/null)" || return 1
+  [[ "$canonical_path" == "$canonical_parent/$(basename -- "$path")" ]] || return 1
+  metadata="$(stat --format '%u|%g|%a|%h|%d:%i' -- "$path" 2>/dev/null)" || return 1
+  IFS='|' read -r owner group mode links identity <<<"$metadata"
+  [[ "$owner" == "$ACCOUNT_UID" && "$group" == "$ACCOUNT_GID" && "$mode" == "$expected_mode" && "$links" == 1 && "$identity" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+  stable_identity="$(stat --format '%d:%i' -- "$path" 2>/dev/null)" || return 1
+  [[ "$stable_identity" == "$identity" ]] || return 1
+  unlink -- "$path"
+}
+
+heartbeat_contract_remove_private_directory() {
+  local path="${1:-}" expected_identity="${2:-}"
+
+  [[ $# == 2 ]] || return 1
+  heartbeat_contract_private_directory_is_safe "$path" "$expected_identity" || return 1
+  rmdir -- "$path"
+}
+
+heartbeat_contract_cleanup_fixture() {
+  local status=0 fixture_local fixture_share
+
+  [[ -n "$HEARTBEAT_CONTRACT_FIXTURE_ROOT_ID" ]] || return 0
+  fixture_local="$HEARTBEAT_CONTRACT_FIXTURE_HOME/.local"
+  fixture_share="$fixture_local/share"
+  if [[ -n "$HEARTBEAT_CONTRACT_FAILURE_MARKER" ]]; then
+    heartbeat_contract_remove_exact_file "$HEARTBEAT_CONTRACT_FAILURE_MARKER" "$HEARTBEAT_CONTRACT_FIXTURE_ROOT" 600 || status=1
+  fi
+  heartbeat_contract_remove_exact_file "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR" 600 || status=1
+  heartbeat_contract_remove_private_directory "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR" "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR_ID" || status=1
+  heartbeat_contract_remove_private_directory "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_ROOT" "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_ROOT_ID" || status=1
+  heartbeat_contract_remove_exact_file "$HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE" "$HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR" 600 || status=1
+  heartbeat_contract_remove_private_directory "$HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR" "$HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR_ID" || status=1
+  heartbeat_contract_remove_private_directory "$HEARTBEAT_CONTRACT_FIXTURE_CONTROL_ROOT" "$HEARTBEAT_CONTRACT_FIXTURE_CONTROL_ROOT_ID" || status=1
+  heartbeat_contract_remove_private_directory "$fixture_share" "$HEARTBEAT_CONTRACT_FIXTURE_SHARE_ID" || status=1
+  heartbeat_contract_remove_private_directory "$fixture_local" "$HEARTBEAT_CONTRACT_FIXTURE_LOCAL_ID" || status=1
+  heartbeat_contract_remove_private_directory "$HEARTBEAT_CONTRACT_FIXTURE_HOME" "$HEARTBEAT_CONTRACT_FIXTURE_HOME_ID" || status=1
+  heartbeat_contract_remove_private_directory "$HEARTBEAT_CONTRACT_FIXTURE_ROOT" "$HEARTBEAT_CONTRACT_FIXTURE_ROOT_ID" || status=1
+  if (( status == 0 )); then
+    HEARTBEAT_CONTRACT_FIXTURE_HOME=''
+    HEARTBEAT_CONTRACT_FIXTURE_ROOT_ID=''
+    HEARTBEAT_CONTRACT_FIXTURE_HOME_ID=''
+    HEARTBEAT_CONTRACT_FIXTURE_LOCAL_ID=''
+    HEARTBEAT_CONTRACT_FIXTURE_SHARE_ID=''
+    HEARTBEAT_CONTRACT_FIXTURE_CONTROL_ROOT=''
+    HEARTBEAT_CONTRACT_FIXTURE_CONTROL_ROOT_ID=''
+    HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR=''
+    HEARTBEAT_CONTRACT_FIXTURE_CONTROL_SECRET_DIR_ID=''
+    HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE=''
+    HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_ROOT=''
+    HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_ROOT_ID=''
+    HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR=''
+    HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR_ID=''
+    HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE=''
+    HEARTBEAT_CONTRACT_FAILURE_MARKER=''
+  fi
+  return "$status"
+}
+
+heartbeat_contract_compose() {
+  local credential_source="${1:-}"
+  shift || return 1
+
+  [[ "$credential_source" == /dev/null || "$credential_source" == "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" ]] || return 1
+  [[ "$HEARTBEAT_CONTRACT_DATABASE" =~ ^remoteops_heartbeat_contract_[0-9]+_[0-9]+_[0-9]+$ ]] || return 1
+  env -i \
+    PATH="$PATH" \
+    HOME="$ACCOUNT_HOME" \
+    REMOTEOPS_TOOLCHAIN_IMAGE="$TOOLCHAIN_IMAGE" \
+    REMOTEOPS_CONTROL_PLANE_UID="$ACCOUNT_UID" \
+    REMOTEOPS_CONTROL_PLANE_GID="$ACCOUNT_GID" \
+    REMOTEOPS_HEARTBEAT_DATABASE_NAME="$HEARTBEAT_CONTRACT_DATABASE" \
+    REMOTEOPS_HEARTBEAT_CONTRACT_DEVICE_ID="$fixture_device_id" \
+    REMOTEOPS_DEVICE_VERIFIER_PEPPER_FILE="$HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE" \
+    REMOTEOPS_DEVICE_SIMULATOR_CREDENTIAL_FILE="$credential_source" \
+    REMOTEOPS_DATABASE_NETWORK_NAME="$DATABASE_NETWORK" \
+    docker compose \
+      --progress quiet \
+      --project-name "$HEARTBEAT_CONTRACT_PROJECT" \
+      --project-directory "$ROOT" \
+      --env-file /dev/null \
+      -f "$HEARTBEAT_COMPOSE_FILE" \
+      "$@"
+}
+
+heartbeat_contract_setup_compose() {
+  [[ "$HEARTBEAT_CONTRACT_DATABASE" =~ ^remoteops_heartbeat_contract_[0-9]+_[0-9]+_[0-9]+$ ]] || return 1
+  heartbeat_contract_private_directory_is_safe "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR" "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR_ID" || return 1
+  [[ "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" == "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR/device-credential" ]] || return 1
+  env -i \
+    PATH="$PATH" \
+    HOME="$ACCOUNT_HOME" \
+    REMOTEOPS_TOOLCHAIN_IMAGE="$TOOLCHAIN_IMAGE" \
+    REMOTEOPS_CONTROL_PLANE_UID="$ACCOUNT_UID" \
+    REMOTEOPS_CONTROL_PLANE_GID="$ACCOUNT_GID" \
+    REMOTEOPS_HEARTBEAT_DATABASE_NAME="$HEARTBEAT_CONTRACT_DATABASE" \
+    REMOTEOPS_HEARTBEAT_CONTRACT_DEVICE_ID='' \
+    REMOTEOPS_HEARTBEAT_CONTRACT_FIXTURE_OUTPUT_DIRECTORY="$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR" \
+    REMOTEOPS_DEVICE_VERIFIER_PEPPER_FILE="$HEARTBEAT_CONTRACT_FIXTURE_PEPPER_FILE" \
+    REMOTEOPS_DEVICE_SIMULATOR_CREDENTIAL_FILE=/dev/null \
+    REMOTEOPS_DATABASE_NETWORK_NAME="$DATABASE_NETWORK" \
+    docker compose \
+      --progress quiet \
+      --project-name "$HEARTBEAT_CONTRACT_PROJECT" \
+      --project-directory "$ROOT" \
+      --env-file /dev/null \
+      -f "$HEARTBEAT_COMPOSE_FILE" \
+      -f "$HEARTBEAT_CONTRACT_SETUP_COMPOSE_FILE" \
+      "$@"
+}
+
+# Runs a step of the heartbeat contract and names it if it fails. The steps and
+# their arguments are fixed, so the message holds nothing that they read.
+heartbeat_contract_step() {
+  "$@" || {
+    local step_status=$?
+    printf 'error: heartbeat contract step failed: %s (status=%s)\n' "$*" "$step_status" >&2
+    return "$step_status"
+  }
+}
+
+heartbeat_contract_create_temporary_file() {
+  local path
+
+  [[ $# == 1 && "$1" =~ ^(output|error|logs|events)$ ]] || return 1
+  path="$(mktemp)" || return 1
+  HEARTBEAT_CONTRACT_TEMPORARY_FILES+=("$path")
+  printf -v "$1" '%s' "$path"
+}
+
+heartbeat_contract_cleanup_temporary_files() {
+  local path status=0
+
+  for path in "${HEARTBEAT_CONTRACT_TEMPORARY_FILES[@]}"; do
+    rm -f -- "$path" || status=1
+  done
+  HEARTBEAT_CONTRACT_TEMPORARY_FILES=()
+  return "$status"
+}
+
+heartbeat_contract_cleanup() {
+  local primary_status="${1:-$?}" cleanup_status=0
+
+  if [[ "$HEARTBEAT_CONTRACT_COMPOSE_STARTED" == true ]]; then
+    heartbeat_contract_compose "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" down --remove-orphans --volumes >/dev/null 2>&1 || cleanup_status=1
+    HEARTBEAT_CONTRACT_COMPOSE_STARTED=false
+  fi
+  heartbeat_contract_cleanup_database || cleanup_status=1
+  heartbeat_contract_cleanup_fixture || cleanup_status=1
+  heartbeat_contract_cleanup_temporary_files || cleanup_status=1
+  return "$cleanup_status"
+}
+
+heartbeat_contract_signal() {
+  local signal_status="${1:-1}" cleanup_status=0
+
+  if heartbeat_contract_cleanup "$signal_status"; then
+    :
+  else
+    cleanup_status=$?
+  fi
+  trap - EXIT HUP INT TERM
+  if (( cleanup_status != 0 )); then
+    printf 'error: heartbeat contract interrupted (status=%s) and cleanup failed (status=%s)\n' "$signal_status" "$cleanup_status" >&2
+  fi
+  exit "$signal_status"
+}
+
+heartbeat_contract_exit() {
+  local primary_status="${1:-$?}" cleanup_status=0
+
+  if heartbeat_contract_cleanup "$primary_status"; then
+    :
+  else
+    cleanup_status=$?
+  fi
+  trap - EXIT HUP INT TERM
+  if (( cleanup_status != 0 )); then
+    printf 'error: heartbeat contract exited (status=%s) and cleanup failed (status=%s)\n' "$primary_status" "$cleanup_status" >&2
+    if (( primary_status == 0 )); then
+      exit "$cleanup_status"
+    fi
+  fi
+  exit "$primary_status"
+}
+
+# The order matters: each state is captured before the probes that must not
+# change it, and the logs are checked after the last probe.
+heartbeat_contract_run_primary() {
+  heartbeat_contract_step heartbeat_contract_failure_cleanup_regression || return
+  heartbeat_contract_step heartbeat_contract_prepare_fixture || return
+  heartbeat_contract_step heartbeat_contract_publish_fixture_pepper || return
+  heartbeat_contract_step heartbeat_contract_create_database || return
+  heartbeat_contract_step heartbeat_contract_build || return
+  heartbeat_contract_step heartbeat_contract_fixture_setup || return
+  heartbeat_contract_step heartbeat_contract_validate_fixture_credential || return
+  heartbeat_contract_step heartbeat_contract_start_control_plane || return
+  heartbeat_contract_step heartbeat_contract_run_simulator || return
+  heartbeat_contract_step heartbeat_contract_capture_non_health_state || return
+  heartbeat_contract_step heartbeat_contract_run_wire accepted-health || return
+  heartbeat_contract_step heartbeat_contract_capture_health_snapshot_state || return
+  heartbeat_contract_step heartbeat_contract_run_wire rejected-health || return
+  heartbeat_contract_step heartbeat_contract_run_wire device-job || return
+  heartbeat_contract_step heartbeat_contract_verify_job_state || return
+  heartbeat_contract_step heartbeat_contract_assert_log_non_disclosure || return
+  heartbeat_contract_step heartbeat_contract_verify_receipt || return
+  heartbeat_contract_step heartbeat_contract_verify_health_state
+}
+
+heartbeat_contract_failure_cleanup_regression() {
+  local cleanup_status
+
+  heartbeat_contract_prepare_fixture || return 1
+  HEARTBEAT_CONTRACT_FAILURE_MARKER="$HEARTBEAT_CONTRACT_FIXTURE_ROOT/.failure-cleanup-regression"
+  (umask 077; set -o noclobber; : >"$HEARTBEAT_CONTRACT_FAILURE_MARKER") || return 1
+  chmod 600 -- "$HEARTBEAT_CONTRACT_FAILURE_MARKER" || return 1
+  if heartbeat_contract_cleanup 1; then
+    cleanup_status=0
+  else
+    cleanup_status=$?
+  fi
+  [[ "$cleanup_status" == 0 && ! -e "$HEARTBEAT_CONTRACT_FIXTURE_ROOT" && ! -L "$HEARTBEAT_CONTRACT_FIXTURE_ROOT" ]]
+}
+
+heartbeat_contract_build() {
+  local output error
+
+  heartbeat_contract_create_temporary_file output || return 1
+  heartbeat_contract_create_temporary_file error || { rm -f -- "$output"; return 1; }
+  if ! toolchain_run 'pnpm --filter @remoteops/control-plane build && pnpm --filter @remoteops/control-plane build:contract' >"$output" 2>"$error"; then
+    rm -f -- "$output" "$error"
+    return 1
+  fi
+  rm -f -- "$output" "$error"
+}
+
+heartbeat_contract_fixture_setup() {
+  local output error fixture_state uuid_pattern
+
+  heartbeat_contract_create_temporary_file output || return 1
+  heartbeat_contract_create_temporary_file error || { rm -f -- "$output"; return 1; }
+  HEARTBEAT_CONTRACT_COMPOSE_STARTED=true
+  if ! heartbeat_contract_setup_compose run --rm --no-deps -T fixture-setup >"$output" 2>"$error"; then
+    rm -f -- "$output" "$error"
+    return 1
+  fi
+  [[ ! -s "$error" ]] || {
+    printf '%s\n' 'error: heartbeat contract fixture setup wrote to stderr (content withheld)' >&2
+    rm -f -- "$output" "$error"
+    return 1
+  }
+  fixture_state="$(<"$output")"
+  rm -f -- "$output" "$error"
+  uuid_pattern='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+  if [[ "$fixture_state" =~ ^fixture\ device_id=($uuid_pattern)\ organization_id=($uuid_pattern)\ user_id=($uuid_pattern)\ asset_id=($uuid_pattern)\ credential_id=($uuid_pattern)$ ]]; then
+    fixture_device_id="${BASH_REMATCH[1]}"
+    fixture_organization_id="${BASH_REMATCH[2]}"
+    fixture_user_id="${BASH_REMATCH[3]}"
+    fixture_asset_id="${BASH_REMATCH[4]}"
+    fixture_credential_id="${BASH_REMATCH[5]}"
+    return 0
+  fi
+  return 1
+}
+
+heartbeat_contract_run_simulator() {
+  local output error expected status
+
+  heartbeat_contract_create_temporary_file output || return 1
+  heartbeat_contract_create_temporary_file error || { rm -f -- "$output"; return 1; }
+  if ! heartbeat_contract_compose "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" run --rm --no-deps -T device-simulator >"$output" 2>"$error"; then
+    rm -f -- "$output" "$error"
+    return 1
+  fi
+  expected="heartbeat accepted for ${fixture_device_id}"
+  [[ ! -s "$error" && "$(<"$output")" == "$expected" ]]
+  status=$?
+  rm -f -- "$output" "$error"
+  return "$status"
+}
+
+heartbeat_contract_capture_non_health_state() {
+  local result
+
+  result="$(heartbeat_contract_admin_scalar "$HEARTBEAT_CONTRACT_DATABASE" "
+    SELECT
+      (SELECT count(*)
+       FROM remoteops.device_heartbeat_receipts AS receipt
+       WHERE receipt.organization_id = '${fixture_organization_id}'
+         AND receipt.device_id = '${fixture_device_id}'
+         AND receipt.asset_id = '${fixture_asset_id}'
+         AND receipt.credential_id = '${fixture_credential_id}')::text
+      || '|'
+      || COALESCE((SELECT max(receipt.received_at)::text
+                   FROM remoteops.device_heartbeat_receipts AS receipt
+                   WHERE receipt.organization_id = '${fixture_organization_id}'
+                     AND receipt.device_id = '${fixture_device_id}'
+                     AND receipt.asset_id = '${fixture_asset_id}'
+                     AND receipt.credential_id = '${fixture_credential_id}'), '')
+      || '|'
+      || (SELECT count(*)
+          FROM remoteops.device_lifecycle_audit_events AS audit
+          WHERE audit.organization_id = '${fixture_organization_id}')::text
+      || '|'
+      || COALESCE((SELECT string_agg(audit.event_type || ':' || audit.occurred_at::text, ',' ORDER BY audit.event_type, audit.occurred_at)
+                   FROM remoteops.device_lifecycle_audit_events AS audit
+                   WHERE audit.organization_id = '${fixture_organization_id}'), '')
+  ")" || return 1
+  [[ "$result" == 1\|* ]] || return 1
+  HEARTBEAT_CONTRACT_NON_HEALTH_STATE="$result"
+}
+
+heartbeat_contract_run_wire() {
+  local action="${1:-}" expected output error status
+
+  case "$action" in
+    accepted-health|rejected-health|device-job)
+      expected="$action wire contract passed"
+      ;;
+    *) return 1 ;;
+  esac
+
+  heartbeat_contract_create_temporary_file output || return 1
+  heartbeat_contract_create_temporary_file error || { rm -f -- "$output"; return 1; }
+  if ! heartbeat_contract_compose "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" run --rm --no-deps -T device-simulator node apps/control-plane/dist-contract/test/heartbeat-contract/contract.js "$action" >"$output" 2>"$error"; then
+    rm -f -- "$output" "$error"
+    return 1
+  fi
+  [[ ! -s "$error" && "$(<"$output")" == "$expected" ]]
+  status=$?
+  rm -f -- "$output" "$error"
+  return "$status"
+}
+
+heartbeat_contract_assert_log_non_disclosure() {
+  local logs
+
+  heartbeat_contract_create_temporary_file logs || return 1
+  if ! heartbeat_contract_compose "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" logs --no-color >"$logs" 2>/dev/null; then
+    rm -f -- "$logs"
+    return 1
+  fi
+  if grep -Eiq 'authorization|credential|fixture|/run/secrets|remoteops[-_]heartbeat[-_]contract|/output|/workspace|(^|[^a-z])sql([^a-z]|$)|secret|verifier|path' "$logs"; then
+    rm -f -- "$logs"
+    return 1
+  fi
+  rm -f -- "$logs"
+}
+
+heartbeat_contract_verify_receipt() {
+  local result
+
+  result="$(heartbeat_contract_admin_scalar "$HEARTBEAT_CONTRACT_DATABASE" "SELECT (SELECT count(*) FROM remoteops.device_heartbeat_receipts AS receipt JOIN remoteops.devices AS device ON device.id = receipt.device_id AND device.organization_id = receipt.organization_id JOIN remoteops.device_asset_bindings AS binding ON binding.id = receipt.device_asset_binding_id AND binding.organization_id = receipt.organization_id AND binding.device_id = receipt.device_id AND binding.asset_id = receipt.asset_id AND binding.ended_at IS NULL JOIN remoteops.device_credentials AS credential ON credential.id = receipt.credential_id AND credential.device_id = receipt.device_id WHERE receipt.organization_id = '${fixture_organization_id}' AND receipt.device_id = '${fixture_device_id}' AND receipt.asset_id = '${fixture_asset_id}' AND receipt.credential_id = '${fixture_credential_id}')::text || '|' || (SELECT count(*) FROM remoteops.device_lifecycle_audit_events AS audit WHERE audit.organization_id = '${fixture_organization_id}')::text || '|' || (NOT EXISTS (SELECT 1 FROM remoteops.device_lifecycle_audit_events AS audit WHERE audit.organization_id = '${fixture_organization_id}' AND (audit.event_type ILIKE '%heartbeat%' OR audit.event_type ILIKE '%presence%')))::text || '|' || COALESCE((SELECT string_agg(audit.event_type, ',' ORDER BY audit.event_type) FROM remoteops.device_lifecycle_audit_events AS audit WHERE audit.organization_id = '${fixture_organization_id}'), '')")" || return 1
+  [[ "$result" == '1|3|true|credential-issued,initial-enrollment-completed,registration-material-issued' ]]
+}
+
+heartbeat_contract_capture_health_snapshot_state() {
+  local result
+
+  result="$(heartbeat_contract_admin_scalar "$HEARTBEAT_CONTRACT_DATABASE" "
+    SELECT
+      (SELECT count(*)
+       FROM remoteops.device_health_snapshots AS snapshot
+       WHERE snapshot.organization_id = '${fixture_organization_id}'
+         AND snapshot.device_id = '${fixture_device_id}'
+         AND snapshot.asset_id = '${fixture_asset_id}'
+         AND snapshot.schema_version = 1
+         AND snapshot.service_state = 'healthy')::text
+      || '|'
+      || COALESCE((SELECT snapshot.device_asset_binding_id::text || ':' || snapshot.received_at::text
+                   FROM remoteops.device_health_snapshots AS snapshot
+                   WHERE snapshot.organization_id = '${fixture_organization_id}'
+                     AND snapshot.device_id = '${fixture_device_id}'
+                     AND snapshot.asset_id = '${fixture_asset_id}'
+                     AND snapshot.schema_version = 1
+                     AND snapshot.service_state = 'healthy'), '')
+  ")" || return 1
+  [[ "$result" == 1\|* ]] || return 1
+  HEARTBEAT_CONTRACT_HEALTH_SNAPSHOT_STATE="$result"
+}
+
+heartbeat_contract_verify_health_state() {
+  local result non_health_state health_snapshot_state
+
+  result="$(heartbeat_contract_admin_scalar "$HEARTBEAT_CONTRACT_DATABASE" "
+    SELECT
+      (SELECT count(*)
+       FROM remoteops.device_health_snapshots AS snapshot
+       WHERE snapshot.organization_id = '${fixture_organization_id}'
+         AND snapshot.device_id = '${fixture_device_id}'
+         AND snapshot.asset_id = '${fixture_asset_id}'
+         AND snapshot.schema_version = 1
+         AND snapshot.service_state = 'healthy')::text
+      || '|'
+      || (SELECT count(*)
+          FROM remoteops.devices AS device
+          JOIN remoteops.device_asset_bindings AS binding
+            ON binding.organization_id = device.organization_id
+           AND binding.device_id = device.id
+           AND binding.ended_at IS NULL
+          LEFT JOIN LATERAL (
+            SELECT receipt.received_at
+            FROM remoteops.device_heartbeat_receipts AS receipt
+            WHERE receipt.organization_id = device.organization_id
+              AND receipt.device_id = device.id
+            ORDER BY receipt.received_at DESC
+            LIMIT 1
+          ) AS latest_receipt ON true
+          WHERE device.organization_id = '${fixture_organization_id}'
+            AND device.id = '${fixture_device_id}'
+            AND device.state = 'active'
+            AND latest_receipt.received_at IS NOT NULL)::text
+  ")" || return 1
+  [[ "$result" == '1|1' ]] || return 1
+  non_health_state="$(heartbeat_contract_admin_scalar "$HEARTBEAT_CONTRACT_DATABASE" "
+    SELECT
+      (SELECT count(*)
+       FROM remoteops.device_heartbeat_receipts AS receipt
+       WHERE receipt.organization_id = '${fixture_organization_id}'
+         AND receipt.device_id = '${fixture_device_id}'
+         AND receipt.asset_id = '${fixture_asset_id}'
+         AND receipt.credential_id = '${fixture_credential_id}')::text
+      || '|'
+      || COALESCE((SELECT max(receipt.received_at)::text
+                   FROM remoteops.device_heartbeat_receipts AS receipt
+                   WHERE receipt.organization_id = '${fixture_organization_id}'
+                     AND receipt.device_id = '${fixture_device_id}'
+                     AND receipt.asset_id = '${fixture_asset_id}'
+                     AND receipt.credential_id = '${fixture_credential_id}'), '')
+      || '|'
+      || (SELECT count(*)
+          FROM remoteops.device_lifecycle_audit_events AS audit
+          WHERE audit.organization_id = '${fixture_organization_id}')::text
+      || '|'
+      || COALESCE((SELECT string_agg(audit.event_type || ':' || audit.occurred_at::text, ',' ORDER BY audit.event_type, audit.occurred_at)
+                   FROM remoteops.device_lifecycle_audit_events AS audit
+                   WHERE audit.organization_id = '${fixture_organization_id}'), '')
+  ")" || return 1
+  health_snapshot_state="$(heartbeat_contract_admin_scalar "$HEARTBEAT_CONTRACT_DATABASE" "
+    SELECT
+      (SELECT count(*)
+       FROM remoteops.device_health_snapshots AS snapshot
+       WHERE snapshot.organization_id = '${fixture_organization_id}'
+         AND snapshot.device_id = '${fixture_device_id}'
+         AND snapshot.asset_id = '${fixture_asset_id}'
+         AND snapshot.schema_version = 1
+         AND snapshot.service_state = 'healthy')::text
+      || '|'
+      || COALESCE((SELECT snapshot.device_asset_binding_id::text || ':' || snapshot.received_at::text
+                   FROM remoteops.device_health_snapshots AS snapshot
+                   WHERE snapshot.organization_id = '${fixture_organization_id}'
+                     AND snapshot.device_id = '${fixture_device_id}'
+                     AND snapshot.asset_id = '${fixture_asset_id}'
+                     AND snapshot.schema_version = 1
+                     AND snapshot.service_state = 'healthy'), '')
+  ")" || return 1
+  [[ "$non_health_state" == "$HEARTBEAT_CONTRACT_NON_HEALTH_STATE" && "$health_snapshot_state" == "$HEARTBEAT_CONTRACT_HEALTH_SNAPSHOT_STATE" ]]
+}
+
+# ADR-005 device contract: the fixture's one remote job ran exactly once,
+# through claim, start and outcome, with the device as the audit actor.
+# ADR-005: its result is stored, and the conflicting report was refused.
+heartbeat_contract_verify_job_state() {
+  local result
+
+  result="$(heartbeat_contract_admin_scalar "$HEARTBEAT_CONTRACT_DATABASE" "SELECT COALESCE((SELECT string_agg(job.state || ':' || (job.claimed_at IS NOT NULL)::text || ':' || (job.execution_started_at IS NOT NULL)::text || ':' || (job.completed_at IS NOT NULL)::text || ':' || COALESCE((SELECT string_agg(audit.event_type || '/' || audit.actor_role || '/' || audit.outcome, ',' ORDER BY audit.occurred_at, audit.id) FROM remoteops.remote_job_lifecycle_audit_events AS audit WHERE audit.organization_id = job.organization_id AND audit.remote_job_id = job.id), '') || ':' || COALESCE((SELECT stored.outcome || '/' || stored.result_contract_key || '/' || stored.result_contract_revision::text || '/' || (stored.payload->>'simulatedEffect') FROM remoteops.remote_job_results AS stored WHERE stored.organization_id = job.organization_id AND stored.remote_job_id = job.id), ''), ';') FROM remoteops.remote_jobs AS job WHERE job.organization_id = '${fixture_organization_id}' AND job.device_id = '${fixture_device_id}' AND job.asset_id = '${fixture_asset_id}'), '')")" || return 1
+  [[ "$result" == 'succeeded:true:true:true:created/administrator/succeeded,claimed/device/succeeded,execution-started/device/succeeded,succeeded/device/succeeded,outcome-report-refused/device/refused:succeeded/development-simulated-result/1/recorded' ]]
+}
+
+heartbeat_contract_start_control_plane() {
+  local output error status
+
+  heartbeat_contract_create_temporary_file output || return 1
+  heartbeat_contract_create_temporary_file error || { rm -f -- "$output"; return 1; }
+  if heartbeat_contract_compose "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" up --detach --wait control-plane >"$output" 2>"$error"; then
+    status=0
+  else
+    status=$?
+  fi
+  rm -f -- "$output" "$error"
+  return "$status"
+}
+
+# ADR-009: the device load harness reuses the heartbeat contract's fixture
+# directory, fixture pepper, disposable database, containers and cleanup. The
+# fixture-setup container enrols the devices and writes their credentials, one
+# record per line, where the contract writes its single credential.
+device_load_fixture_setup() {
+  local output error fixture_state uuid_pattern
+
+  heartbeat_contract_create_temporary_file output || return 1
+  heartbeat_contract_create_temporary_file error || { rm -f -- "$output"; return 1; }
+  HEARTBEAT_CONTRACT_COMPOSE_STARTED=true
+  if ! heartbeat_contract_setup_compose run --rm --no-deps -T fixture-setup node apps/control-plane/dist-contract/test/device-load/load.js setup "$DEVICE_LOAD_DEVICE_COUNT" >"$output" 2>"$error"; then
+    rm -f -- "$output" "$error"
+    return 1
+  fi
+  [[ ! -s "$error" ]] || {
+    printf '%s\n' 'error: device load fixture setup wrote to stderr (content withheld)' >&2
+    rm -f -- "$output" "$error"
+    return 1
+  }
+  fixture_state="$(<"$output")"
+  rm -f -- "$output" "$error"
+  uuid_pattern='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+  [[ "$fixture_state" =~ ^device\ load\ fixture\ devices=${DEVICE_LOAD_DEVICE_COUNT}\ organization_id=($uuid_pattern)$ ]] || return 1
+  DEVICE_LOAD_ORGANIZATION_ID="${BASH_REMATCH[1]}"
+}
+
+# The setup wrote exactly the expected credential records and nothing else.
+device_load_validate_credentials() {
+  local metadata owner group mode links size
+
+  heartbeat_contract_private_directory_is_safe "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR" "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR_ID" || return 1
+  [[ "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" == "$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR/device-credential" ]] || return 1
+  (
+    shopt -s dotglob nullglob
+    local -a entries=("$HEARTBEAT_CONTRACT_FIXTURE_SIMULATOR_SECRET_DIR"/*)
+    [[ "${#entries[@]}" == 1 && "${entries[0]}" == "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" ]]
+  ) || return 1
+  [[ -f "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" && ! -L "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" ]] || return 1
+  metadata="$(stat --format '%u|%g|%a|%h|%s' -- "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" 2>/dev/null)" || return 1
+  IFS='|' read -r owner group mode links size <<<"$metadata"
+  [[ "$owner" == "$ACCOUNT_UID" && "$group" == "$ACCOUNT_GID" && "$mode" == 600 && "$links" == 1 ]] || return 1
+  [[ "$size" == "$((DEVICE_LOAD_DEVICE_COUNT * DEVICE_LOAD_CREDENTIAL_RECORD_BYTES))" ]]
+}
+
+# The report has exactly six lines of counts, timings and the acceptance
+# verdict, in order; anything else, such as an identifier or a credential,
+# fails the run unprinted. A failed verdict fails the run after every figure,
+# the server's included, is printed.
+device_load_report_is_expected() {
+  local report="${1:-}" line index=0 limit summary reason
+
+  [[ $# == 1 ]] || return 1
+  limit='([0-9]+|unlimited)'
+  summary='requests=[0-9]+ elapsed=[0-9]+\.[0-9]s throughput=[0-9]+\.[0-9]/s results=(none|[0-9A-Za-z_]+:[0-9]+(,[0-9A-Za-z_]+:[0-9]+)*) latency-ms (p50=[0-9]+ p95=[0-9]+ p99=[0-9]+ max=[0-9]+|n/a)'
+  reason='(steady-results|steady-p95|burst-results)'
+  while IFS= read -r line; do
+    case "$index" in
+      0) [[ "$line" =~ ^device\ load:\ devices=${DEVICE_LOAD_DEVICE_COUNT}\ steady=[0-9]+s\ cycle=[0-9]+s\ jitter=[0-9]+s\ deadline=[0-9]+s\ client-open-files=(${limit}/${limit}|unknown)$ ]] || return 1 ;;
+      1) [[ "$line" =~ ^steady\ heartbeat:\ ${summary}$ ]] || return 1 ;;
+      2) [[ "$line" =~ ^steady\ poll:\ ${summary}$ ]] || return 1 ;;
+      3) [[ "$line" =~ ^burst\ heartbeat:\ ${summary}$ ]] || return 1 ;;
+      4) [[ "$line" =~ ^device\ load\ heartbeats\ attempted=([0-9]+)\ accepted=([0-9]+)$ ]] || return 1
+         DEVICE_LOAD_HEARTBEATS_ATTEMPTED="${BASH_REMATCH[1]}"
+         DEVICE_LOAD_HEARTBEATS_ACCEPTED="${BASH_REMATCH[2]}" ;;
+      5) [[ "$line" =~ ^device\ load\ acceptance:\ (passed|failed\ reasons=${reason}(,${reason})*)$ ]] || return 1
+         DEVICE_LOAD_ACCEPTANCE="${BASH_REMATCH[1]%% *}" ;;
+      *) return 1 ;;
+    esac
+    ((index += 1))
+  done <<<"$report"
+  (( index == 6 ))
+}
+
+device_load_run() {
+  local output error report
+
+  heartbeat_contract_create_temporary_file output || return 1
+  heartbeat_contract_create_temporary_file error || { rm -f -- "$output"; return 1; }
+  if ! heartbeat_contract_compose "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" run --rm --no-deps -T device-simulator node apps/control-plane/dist-contract/test/device-load/load.js run "$DEVICE_LOAD_DEVICE_COUNT" >"$output" 2>"$error"; then
+    rm -f -- "$output" "$error"
+    return 1
+  fi
+  [[ ! -s "$error" ]] || {
+    rm -f -- "$output" "$error"
+    return 1
+  }
+  report="$(<"$output")"
+  rm -f -- "$output" "$error"
+  device_load_report_is_expected "$report" || return 1
+  printf '%s\n' "$report"
+}
+
+# ADR-009: a graceful stop makes the control plane log its last
+# device ingress summary, so it must exit by itself, with status 0.
+device_load_stop_control_plane() {
+  local state
+
+  heartbeat_contract_compose "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" stop control-plane >/dev/null 2>&1 || {
+    printf '%s\n' 'error: device load could not stop the control plane' >&2
+    return 1
+  }
+  state="$(heartbeat_contract_compose "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" ps --all --format '{{.State}} {{.ExitCode}}' control-plane 2>/dev/null)" || state=''
+  [[ "$state" == 'exited 0' ]] && return 0
+  [[ "$state" =~ ^[a-z]+\ [0-9]{1,3}$ ]] || state='unknown'
+  printf 'error: the control plane did not exit cleanly when stopped (state: %s)\n' "$state" >&2
+  return 1
+}
+
+# The validator prints one line per summary window, one per route in it and
+# then the totals, numbers and route patterns only; anything else fails the
+# run unprinted.
+device_load_server_summaries_are_expected() {
+  local summaries="${1:-}" line window=0 totals=false heartbeats='' count decimal route
+
+  [[ $# == 1 ]] || return 1
+  count='(0|[1-9][0-9]*)'
+  decimal='(0|[1-9][0-9]*)\.[0-9]'
+  route='(/v1/device(/(:id|[a-z]+))+|unmatched)'
+  while IFS= read -r line; do
+    [[ "$totals" == false ]] || return 1
+    if [[ "$line" =~ ^server\ window\ ([1-9][0-9]*):\ seconds=${decimal}\ pool\ total=${count}\ idle=${count}\ waiting=${count}\ admission\ active=${count}\ waiting=${count}\ peak-waiting=${count}$ ]]; then
+      [[ "${BASH_REMATCH[1]}" == "$((window + 1))" ]] || return 1
+      ((window += 1))
+    elif [[ "$line" =~ ^server\ window\ ([1-9][0-9]*)\ ${route}:\ requests=${count}\ 2xx=${count}\ 3xx=${count}\ 4xx=${count}\ 5xx=${count}\ 401=${count}\ 429=${count}\ 503=${count}\ latency-ms\ p50=${decimal}\ p95=${decimal}\ p99=${decimal}\ max=${decimal}$ ]]; then
+      [[ "${BASH_REMATCH[1]}" == "$window" ]] || return 1
+    elif [[ "$line" =~ ^server\ totals:\ windows=([1-9][0-9]*)\ heartbeat-2xx=(0|[1-9][0-9]*)$ ]]; then
+      [[ "${BASH_REMATCH[1]}" == "$window" ]] || return 1
+      heartbeats="${BASH_REMATCH[2]}"
+      totals=true
+    else
+      return 1
+    fi
+  done <<<"$summaries"
+  [[ "$totals" == true ]] || return 1
+  DEVICE_LOAD_SERVER_HEARTBEATS="$heartbeats"
+}
+
+# ADR-009: only the summary events of the stopped control plane's
+# log reach the strict validator, in a container without the credentials.
+device_load_server_summaries() {
+  local logs events output error summaries
+
+  heartbeat_contract_create_temporary_file logs || return 1
+  heartbeat_contract_create_temporary_file events || { rm -f -- "$logs"; return 1; }
+  heartbeat_contract_create_temporary_file output || { rm -f -- "$logs" "$events"; return 1; }
+  heartbeat_contract_create_temporary_file error || { rm -f -- "$logs" "$events" "$output"; return 1; }
+  if ! heartbeat_contract_compose "$HEARTBEAT_CONTRACT_FIXTURE_CREDENTIAL_FILE" logs --no-color --no-log-prefix control-plane >"$logs" 2>/dev/null; then
+    printf '%s\n' 'error: device load could not read the control-plane log' >&2
+    rm -f -- "$logs" "$events" "$output" "$error"
+    return 1
+  fi
+  if ! grep -F '"event":"device-ingress-summary"' "$logs" >"$events"; then
+    printf '%s\n' 'error: the control-plane log holds no device ingress summary' >&2
+    rm -f -- "$logs" "$events" "$output" "$error"
+    return 1
+  fi
+  if ! heartbeat_contract_compose /dev/null run --rm --no-deps -T device-simulator node apps/control-plane/dist-contract/test/device-load/load.js summaries <"$events" >"$output" 2>"$error" \
+    || [[ -s "$error" ]]; then
+    if [[ "$(<"$error")" == 'device load failed' ]]; then
+      printf '%s\n' 'error: the device ingress summaries failed validation (content withheld)' >&2
+    else
+      printf '%s\n' 'error: the device ingress summary validator did not run cleanly (content withheld)' >&2
+    fi
+    rm -f -- "$logs" "$events" "$output" "$error"
+    return 1
+  fi
+  summaries="$(<"$output")"
+  rm -f -- "$logs" "$events" "$output" "$error"
+  device_load_server_summaries_are_expected "$summaries" || {
+    printf '%s\n' 'error: the device ingress summary validator printed unexpected lines (content withheld)' >&2
+    return 1
+  }
+  printf '%s\n' "$summaries"
+}
+
+# The client report's verdict, checked last so that a failed run still prints
+# the server's figures and verifies the receipts.
+device_load_assert_acceptance() {
+  [[ "$DEVICE_LOAD_ACCEPTANCE" == passed ]] || {
+    printf '%s\n' 'error: device load acceptance failed; the report above gives the reasons' >&2
+    return 1
+  }
+}
+
+# Every accepted heartbeat is stored; a timed-out one may be stored too. The
+# server answered every accepted heartbeat with a 2xx, after storing it.
+device_load_verify_receipts() {
+  local receipts
+
+  [[ "$DEVICE_LOAD_ORGANIZATION_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || return 1
+  [[ "$DEVICE_LOAD_HEARTBEATS_ATTEMPTED" =~ ^[0-9]+$ && "$DEVICE_LOAD_HEARTBEATS_ACCEPTED" =~ ^[0-9]+$ ]] || return 1
+  [[ "$DEVICE_LOAD_SERVER_HEARTBEATS" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+  receipts="$(heartbeat_contract_admin_scalar "$HEARTBEAT_CONTRACT_DATABASE" "SELECT count(*) FROM remoteops.device_heartbeat_receipts WHERE organization_id = '${DEVICE_LOAD_ORGANIZATION_ID}'")" || return 1
+  [[ "$receipts" =~ ^[0-9]+$ ]] || return 1
+  (( receipts >= DEVICE_LOAD_HEARTBEATS_ACCEPTED && receipts <= DEVICE_LOAD_HEARTBEATS_ATTEMPTED \
+    && DEVICE_LOAD_SERVER_HEARTBEATS >= DEVICE_LOAD_HEARTBEATS_ACCEPTED && DEVICE_LOAD_SERVER_HEARTBEATS <= receipts )) || {
+    printf 'error: stored heartbeats do not match the counts (receipts=%s server-2xx=%s)\n' "$receipts" "$DEVICE_LOAD_SERVER_HEARTBEATS" >&2
+    return 1
+  }
+}
+
+device_load_run_primary() {
+  heartbeat_contract_prepare_fixture || return
+  heartbeat_contract_publish_fixture_pepper || return
+  heartbeat_contract_create_database || return
+  heartbeat_contract_build || return
+  device_load_fixture_setup || return
+  device_load_validate_credentials || return
+  heartbeat_contract_start_control_plane || return
+  device_load_run || return
+  device_load_stop_control_plane || return
+  heartbeat_contract_assert_log_non_disclosure || return
+  device_load_server_summaries || return
+  device_load_verify_receipts || return
+  device_load_assert_acceptance
+}
+
+require_repository_files() {
+  local path
+  for path in \
+    "$ROOT/apps/control-plane/package.json" \
+    "$ROOT/apps/control-plane/tsconfig.json" \
+    "$ROOT/apps/control-plane/tsconfig.build.json" \
+    "$ROOT/apps/control-plane/tsconfig.dev.json" \
+    "$ROOT/apps/control-plane/eslint.config.mjs" \
+    "$TOOLCHAIN_COMPOSE_FILE" \
+    "$INTEGRATION_COMPOSE_FILE" \
+    "$PRIVILEGED_INTEGRATION_COMPOSE_FILE" \
+    "$HEARTBEAT_COMPOSE_FILE" \
+    "$HEARTBEAT_CONTRACT_SETUP_COMPOSE_FILE" \
+    "$DATABASE_COMPOSE_FILE" \
+    "$ROOT/apps/control-plane/dev/server.ts" \
+    "$ROOT/apps/control-plane/dev/simulate-device.ts" \
+    "$ROOT/apps/control-plane/dev/demo-devices.ts" \
+    "$ROOT/apps/control-plane/src/server.ts" \
+    "$ROOT/apps/control-plane/test/heartbeat-contract/contract.ts" \
+    "$ROOT/apps/control-plane/test/device-load/load.ts" \
+    "$ROOT/apps/control-plane/src/device-heartbeat/simulator.ts"; do
+    [[ -f "$path" && ! -L "$path" ]] || die 'a required control-plane file is missing, non-regular, or a symlink'
+  done
+}
+
+cmd_config() {
+  [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]] || die 'toolchain identity configuration is absent; run ./scripts/dev config'
+  validate_device_verifier_pepper
+  require_repository_files
+  toolchain_compose config --quiet
+  check_compose \
+    "$INTEGRATION_COMPOSE_FILE" integration_compose \
+    "$PRIVILEGED_INTEGRATION_COMPOSE_FILE" privileged_integration_compose \
+    "$DEVELOPMENT_COMPOSE_FILE" development_compose \
+    "$HEARTBEAT_COMPOSE_FILE" heartbeat_compose_static \
+    "$HEARTBEAT_CONTRACT_SETUP_COMPOSE_FILE" heartbeat_contract_setup_compose_static \
+    "$OPERATOR_AUTHENTICATION_COMPOSE_FILE" operator_authentication_compose_static
+  printf '%s\n' 'Control-plane static configuration is valid; no application or database state was changed.'
+}
+
+cmd_provision_device_verifier_pepper() {
+  provision_device_verifier_pepper
+}
+
+cmd_provision_heartbeat_certificates() {
+  provision_heartbeat_certificates
+}
+
+cmd_rotate_heartbeat_certificates() {
+  rotate_heartbeat_certificates
+}
+
+# Prints the public CA certificate, for a browser or curl.
+cmd_ca_certificate() {
+  validate_heartbeat_certificates
+  # shellcheck disable=SC2016
+  secret_volume_run "${TLS_CA_VOLUME}:/secret" ro root 'openssl x509 -in "$SECRET_DIR/certificate"'
+}
+
+cmd_operator_authentication_config() {
+  [[ -n "${REMOTEOPS_OPERATOR_EXTERNAL_ORIGIN:-}" && -n "${REMOTEOPS_OPERATOR_OIDC_ISSUER:-}" && -n "${REMOTEOPS_OPERATOR_OIDC_CLIENT_ID:-}" && -n "${REMOTEOPS_OPERATOR_OIDC_REQUIRED_MFA_ACR:-}" ]] || die 'operator authentication configuration is incomplete or invalid'
+  require_repository_files
+  check_compose "$OPERATOR_AUTHENTICATION_COMPOSE_FILE" operator_authentication_compose_static
+  validate_operator_oidc_client_secret
+  printf '%s\n' 'Operator authentication static configuration is valid; no container, application, or database state was changed.'
+}
+
+cmd_heartbeat_contract() {
+  local primary_status=0 cleanup_status=0
+
+  validate_privileged_secrets
+  heartbeat_contract_validate_bootstrap_secret || die 'heartbeat contract bootstrap secret metadata is invalid'
+  validate_heartbeat_certificates
+  require_repository_files
+  check_compose \
+    "$HEARTBEAT_COMPOSE_FILE" heartbeat_compose_static \
+    "$HEARTBEAT_CONTRACT_SETUP_COMPOSE_FILE" heartbeat_contract_setup_compose_static
+  trap 'heartbeat_contract_exit "$?"' EXIT
+  trap 'heartbeat_contract_signal 129' HUP
+  trap 'heartbeat_contract_signal 130' INT
+  trap 'heartbeat_contract_signal 143' TERM
+  if heartbeat_contract_run_primary; then
+    :
+  else
+    primary_status=$?
+  fi
+  if heartbeat_contract_cleanup "$primary_status"; then
+    :
+  else
+    cleanup_status=$?
+  fi
+  trap - EXIT HUP INT TERM
+  if (( primary_status != 0 )); then
+    if (( cleanup_status != 0 )); then
+      printf 'error: heartbeat contract failed (status=%s) and cleanup failed (status=%s)\n' "$primary_status" "$cleanup_status" >&2
+    fi
+    return "$primary_status"
+  fi
+  if (( cleanup_status != 0 )); then
+    printf 'error: heartbeat contract completed but cleanup failed (status=%s)\n' "$cleanup_status" >&2
+    return "$cleanup_status"
+  fi
+  printf '%s\n' 'heartbeat contract passed'
+}
+
+cmd_oidc_contract() {
+  validate_device_verifier_pepper
+  toolchain_run 'pnpm --filter @remoteops/control-plane build && pnpm --filter @remoteops/control-plane test:oidc-contract'
+  run_privileged_oidc_browser_contract
+}
+
+# ADR-009: run alone; it takes about six minutes and prints counts and timings
+# only.
+cmd_device_load() {
+  local primary_status=0 cleanup_status=0
+
+  validate_privileged_secrets
+  heartbeat_contract_validate_bootstrap_secret || die 'device load bootstrap secret metadata is invalid'
+  validate_heartbeat_certificates
+  require_repository_files
+  check_compose \
+    "$HEARTBEAT_COMPOSE_FILE" heartbeat_compose_static \
+    "$HEARTBEAT_CONTRACT_SETUP_COMPOSE_FILE" heartbeat_contract_setup_compose_static
+  trap 'heartbeat_contract_exit "$?"' EXIT
+  trap 'heartbeat_contract_signal 129' HUP
+  trap 'heartbeat_contract_signal 130' INT
+  trap 'heartbeat_contract_signal 143' TERM
+  if device_load_run_primary; then
+    :
+  else
+    primary_status=$?
+  fi
+  if heartbeat_contract_cleanup "$primary_status"; then
+    :
+  else
+    cleanup_status=$?
+  fi
+  trap - EXIT HUP INT TERM
+  if (( primary_status != 0 )); then
+    printf 'error: device load failed (status=%s)\n' "$primary_status" >&2
+    if (( cleanup_status != 0 )); then
+      printf 'error: device load cleanup also failed (status=%s)\n' "$cleanup_status" >&2
+    fi
+    return "$primary_status"
+  fi
+  if (( cleanup_status != 0 )); then
+    printf 'error: device load completed but cleanup failed (status=%s)\n' "$cleanup_status" >&2
+    return "$cleanup_status"
+  fi
+  printf '%s\n' 'device load completed'
+}
+
+# Development control plane (ADR-011). It runs the dist-dev/ entrypoint against
+# the local database, published only on loopback.
+development_compose() {
+  env -i \
+    PATH="$PATH" \
+    HOME="$ACCOUNT_HOME" \
+    REMOTEOPS_TOOLCHAIN_IMAGE="$TOOLCHAIN_IMAGE" \
+    REMOTEOPS_CONTROL_PLANE_UID="$ACCOUNT_UID" \
+    REMOTEOPS_CONTROL_PLANE_GID="$ACCOUNT_GID" \
+    REMOTEOPS_DEVELOPMENT_HOST_PORT="$DEVELOPMENT_HOST_PORT" \
+    REMOTEOPS_DATABASE_NETWORK_NAME="$DATABASE_NETWORK" \
+    docker compose \
+      --progress quiet \
+      --project-name "$DEVELOPMENT_PROJECT" \
+      --project-directory "$ROOT" \
+      --env-file /dev/null \
+      -f "$DEVELOPMENT_COMPOSE_FILE" \
+      "$@"
+}
+
+cmd_development_start() {
+  validate_runtime_secret
+  validate_device_verifier_pepper
+  validate_heartbeat_certificates
+  require_repository_files
+  check_compose "$DEVELOPMENT_COMPOSE_FILE" development_compose
+  toolchain_run 'pnpm --filter @remoteops/control-plane build && pnpm --filter @remoteops/control-plane build:dev'
+  # Recreate on every start so the server always runs the build just made.
+  if ! development_compose up --detach --wait --force-recreate control-plane; then
+    development_compose logs --no-color --no-log-prefix --tail 20 control-plane >&2 || true
+    die 'the development control plane did not become healthy'
+  fi
+  printf 'Development control plane is running. Sign in at https://localhost:%s/dev/login\n' "$DEVELOPMENT_HOST_PORT"
+}
+
+cmd_development_stop() {
+  [[ -f "$DEVELOPMENT_COMPOSE_FILE" && ! -L "$DEVELOPMENT_COMPOSE_FILE" ]] || die 'the development Compose file is missing, non-regular, or a symlink'
+  development_compose down --remove-orphans
+  printf '%s\n' 'Development control plane stopped. Sessions ended; database data is kept.'
+}
+
+# The server runs detached. Its log lasts as long as its container, so it can
+# still be read after the server has exited.
+cmd_development_logs() {
+  local container
+
+  [[ -f "$DEVELOPMENT_COMPOSE_FILE" && ! -L "$DEVELOPMENT_COMPOSE_FILE" ]] || die 'the development Compose file is missing, non-regular, or a symlink'
+  container="$(development_compose ps --all --quiet control-plane)" || die 'unable to inspect the development control plane'
+  [[ -n "$container" ]] || die 'there is no development control plane; start it with ./scripts/dev up'
+  development_compose logs --no-color --no-log-prefix control-plane
+}
+
+cmd_development_simulate_device() {
+  local running
+
+  validate_heartbeat_certificates
+  check_compose "$DEVELOPMENT_COMPOSE_FILE" development_compose
+  [[ -f "$ROOT/apps/control-plane/dist-dev/dev/simulate-device.js" ]] || die 'the development build is missing; run ./scripts/dev up first'
+  running="$(development_compose ps --status running --services)" || die 'unable to inspect the development control plane'
+  [[ "$running" == *control-plane* ]] || die 'the development control plane is not running; start it with ./scripts/dev up'
+  if [[ -t 0 ]]; then
+    printf '%s\n' 'Paste the registration material JSON returned by the issuance route, then press Enter.' >&2
+  fi
+  development_compose run --rm --no-deps -T device-simulator
+}
+
+# ADR-011: `./scripts/dev demo` runs this after `./scripts/dev up`. The demo
+# devices run in the background until `./scripts/dev down`.
+cmd_development_demo() {
+  local running
+
+  validate_heartbeat_certificates
+  check_compose "$DEVELOPMENT_COMPOSE_FILE" development_compose
+  [[ -f "$ROOT/apps/control-plane/dist-dev/dev/demo-devices.js" ]] || die 'the development build is missing; run ./scripts/dev up first'
+  running="$(development_compose ps --status running --services)" || die 'unable to inspect the development control plane'
+  [[ "$running" == *control-plane* ]] || die 'the development control plane is not running; start it with ./scripts/dev up'
+  if [[ "$running" == *demo-devices* ]]; then
+    printf '%s\n' 'The demo devices are already running.'
+  else
+    printf '%s\n' 'Enrolling the demo devices. Their first heartbeats come within a minute.'
+    if ! development_compose up --detach --wait demo-devices; then
+      development_compose logs --no-color --no-log-prefix --tail 20 demo-devices >&2 || true
+      development_compose rm --force --stop demo-devices >/dev/null 2>&1 || true
+      die 'the demo devices did not start'
+    fi
+    development_compose logs --no-color --no-log-prefix demo-devices
+  fi
+  printf '\nOpen https://localhost:%s/dev/login and sign in as a seeded user:\n' "$DEVELOPMENT_HOST_PORT"
+  cat <<'EOF'
+  Ana Admin       administrator in Acme Field Services
+  Oscar Operator  operator in Acme Field Services
+  Morgan Mixed    administrator in Acme Field Services, operator in Borealis Maintenance
+  Bea Borealis    administrator in Borealis Maintenance
+The browser warns because the certificate's CA is local: accept it for localhost,
+or import the CA that ./scripts/control-plane ca-certificate prints.
+The devices report about every minute until ./scripts/dev down, which keeps the data.
+EOF
+}
+
+# ADR-008: the pinned Playwright image, its dependencies and its one writable
+# folder, for the browser tests and the README's screenshots.
+prepare_browser_test_container() {
+  [[ -f "$ROOT/apps/control-plane/node_modules/@playwright/test/cli.js" ]] || die 'the browser test dependencies are missing; run ./scripts/control-plane install'
+  if ! docker image inspect "$BROWSER_TEST_IMAGE" >/dev/null 2>&1; then
+    printf '%s\n' 'Pulling the pinned Playwright image (about 1 GB) once.' >&2
+    docker pull --quiet "$BROWSER_TEST_IMAGE" >/dev/null || die 'unable to pull the pinned Playwright image'
+  fi
+  [[ ! -L "$BROWSER_TEST_RESULTS" ]] || die 'the browser test results folder must not be a symlink'
+  mkdir -p "$BROWSER_TEST_RESULTS"
+}
+
+# ADR-008: keyboard and accessibility journeys in Chromium,
+# Firefox and WebKit, one browser at a time, against the running development
+# control plane with the seed data. An optional argument runs one browser.
+cmd_development_browser_test() {
+  local running project="${1:-}"
+
+  case "$project" in
+    ''|chromium|firefox|webkit) ;;
+    *) die 'development-browser-test accepts chromium, firefox or webkit' ;;
+  esac
+  check_compose "$DEVELOPMENT_COMPOSE_FILE" development_compose
+  running="$(development_compose ps --status running --services)" || die 'unable to inspect the development control plane'
+  [[ "$running" == *control-plane* ]] || die 'the development control plane is not running; start it with ./scripts/dev up'
+  prepare_browser_test_container
+  if [[ -n "$project" ]]; then
+    development_compose run --rm --no-deps -T browser-test --project "$project"
+  else
+    development_compose run --rm --no-deps -T browser-test
+  fi
+}
+
+# `./scripts/dev screenshots`: the README's screenshots of the console, taken
+# in the browser test container against the running demo, then copied into
+# docs/images/. They show the demo's records, so take them on a fresh demo
+# (docs/operations/development-workflow.md).
+cmd_development_screenshots() {
+  local running image name
+  local -a images
+
+  check_compose "$DEVELOPMENT_COMPOSE_FILE" development_compose
+  running="$(development_compose ps --status running --services)" || die 'unable to inspect the development control plane'
+  [[ "$running" == *control-plane* && "$running" == *demo-devices* ]] || die 'the demo is not running; start it with ./scripts/dev demo'
+  prepare_browser_test_container
+  development_compose run --rm --no-deps -T --entrypoint node browser-test \
+    node_modules/@playwright/test/cli.js test --config test/browser/screenshots.config.ts || die 'the screenshots failed; they need a fresh demo, see docs/operations/development-workflow.md'
+  shopt -s nullglob
+  images=("$BROWSER_TEST_RESULTS"/screenshots/*.png)
+  shopt -u nullglob
+  [[ ${#images[@]} -gt 0 ]] || die 'no screenshot was written'
+  mkdir -p "$ROOT/docs/images"
+  [[ ! -L "$ROOT/docs/images" ]] || die 'docs/images must not be a symlink'
+  for image in "${images[@]}"; do
+    name="$(basename "$image")"
+    [[ -f "$image" && ! -L "$image" && ! -L "$ROOT/docs/images/$name" ]] || die 'a screenshot or its copy in docs/images is not a regular file'
+    install -m 0644 "$image" "$ROOT/docs/images/$name"
+    printf 'docs/images/%s\n' "$name"
+  done
+}
+
+# ADR-011: the operator OIDC client secret comes from the identity provider.
+# It belongs to the caller's UID and GID, the control plane's user, and is 32 to
+# 512 printable ASCII characters at mode 0400.
+validate_operator_oidc_client_secret() {
+  secret_volume_state "$OPERATOR_OIDC_CLIENT_VOLUME" "$OPERATOR_OIDC_CLIENT_VOLUME_RESOURCE" || die 'the operator OIDC client secret is unavailable; run ./scripts/control-plane import-operator-oidc-client-secret'
+  secret_volume_file_is_expected "$OPERATOR_OIDC_CLIENT_VOLUME" "$OPERATOR_OIDC_CLIENT_VOLUME_FILE" "$ACCOUNT_UID" "$ACCOUNT_GID" 400 32 512 || die 'the operator OIDC client secret is unavailable or unsafe'
+}
+
+# Reads the client secret from standard input, hidden on a terminal, and
+# imports it into its volume. One trailing newline is ignored. The value is
+# never echoed, logged or passed as an argument, and an imported secret is
+# never replaced.
+cmd_import_operator_oidc_client_secret() {
+  local secret='' state=0 metadata result rest
+
+  secret_volume_state "$OPERATOR_OIDC_CLIENT_VOLUME" "$OPERATOR_OIDC_CLIENT_VOLUME_RESOURCE" || state=$?
+  case "$state" in
+    0)
+      metadata="$(secret_volume_file_metadata "$OPERATOR_OIDC_CLIENT_VOLUME" "$OPERATOR_OIDC_CLIENT_VOLUME_FILE")" || die 'unable to inspect the operator OIDC client-secret volume'
+      [[ "$metadata" == absent ]] || die 'an operator OIDC client secret is already imported; it is never replaced'
+      ;;
+    1) ;;
+    *) die 'the operator OIDC client-secret volume is unusable; inspect it before retrying' ;;
+  esac
+  if [[ -t 0 ]]; then
+    printf '%s' 'Operator OIDC client secret (input hidden): ' >&2
+    IFS= read -r -s secret || :
+    printf '\n' >&2
+  elif IFS= read -r -d '' -n 514 secret; then
+    # A NUL byte or more than 513 bytes ended the read early.
+    die 'the operator OIDC client secret must be 32 to 512 printable ASCII characters'
+  fi
+  secret="${secret%$'\n'}"
+  # Counts every byte outside 0x21-0x7e, including any newline left inside.
+  rest="$(printf '%s' "$secret" | LC_ALL=C tr -d '\041-\176' | wc -c)" || die 'unable to check the operator OIDC client secret'
+  (( rest == 0 )) || die 'the operator OIDC client secret must be 32 to 512 printable ASCII characters'
+  (( ${#secret} >= 32 && ${#secret} <= 512 )) || die 'the operator OIDC client secret must be 32 to 512 printable ASCII characters'
+  secret_volume_ensure "$OPERATOR_OIDC_CLIENT_VOLUME" "$OPERATOR_OIDC_CLIENT_VOLUME_RESOURCE" || die 'the operator OIDC client-secret volume is unusable; inspect it before retrying'
+  result="$(printf '%s' "$secret" | secret_volume_publish "$OPERATOR_OIDC_CLIENT_VOLUME" "$OPERATOR_OIDC_CLIENT_VOLUME_FILE" import "$ACCOUNT_UID" "$ACCOUNT_GID" 400 32 512 false)" || die 'unable to import the operator OIDC client secret safely'
+  [[ "$result" == imported ]] || die 'the operator OIDC client-secret volume changed during the import; inspect it before retrying'
+  printf '%s' "$secret" | secret_volume_file_matches "$OPERATOR_OIDC_CLIENT_VOLUME" "$OPERATOR_OIDC_CLIENT_VOLUME_FILE" "${ACCOUNT_UID}:${ACCOUNT_GID}" || die 'the imported operator OIDC client secret does not match its input'
+  secret=''
+  printf '%s\n' 'Imported the operator OIDC client secret into its Docker volume.'
+}
+
+cmd_lock() {
+  cmd_config
+  toolchain_run 'pnpm install --lockfile-only'
+}
+
+cmd_install() {
+  cmd_config
+  toolchain_run 'pnpm install --frozen-lockfile'
+}
+
+cmd_format() {
+  validate_device_verifier_pepper
+  toolchain_run 'pnpm --filter @remoteops/control-plane format'
+}
+
+cmd_format_check() {
+  validate_device_verifier_pepper
+  toolchain_run 'pnpm --filter @remoteops/control-plane format:check'
+}
+
+cmd_lint() {
+  validate_device_verifier_pepper
+  toolchain_run 'pnpm --filter @remoteops/control-plane lint'
+}
+
+cmd_static() {
+  validate_device_verifier_pepper
+  toolchain_run 'pnpm --filter @remoteops/control-plane static'
+}
+
+cmd_typecheck() {
+  validate_device_verifier_pepper
+  toolchain_run 'pnpm --filter @remoteops/control-plane typecheck'
+}
+
+cmd_unit() {
+  toolchain_run 'pnpm --filter @remoteops/control-plane test:unit'
+}
+
+run_normal_integration() {
+  validate_runtime_secret
+  check_compose "$INTEGRATION_COMPOSE_FILE" integration_compose
+  integration_compose run --rm --no-deps -T integration-test bash -ceu "$(runtime_prelude); pnpm --filter @remoteops/control-plane test:integration"
+}
+
+cleanup_privileged_integration() {
+  privileged_integration_compose down --remove-orphans >/dev/null 2>&1
+}
+
+run_privileged_integration() {
+  local primary_status=0 cleanup_status=0
+  validate_privileged_secrets
+  check_compose "$PRIVILEGED_INTEGRATION_COMPOSE_FILE" privileged_integration_compose
+  if privileged_integration_compose run --rm --no-deps -T privileged-integration-test; then
+    :
+  else
+    primary_status=$?
+  fi
+  if cleanup_privileged_integration; then
+    :
+  else
+    cleanup_status=$?
+  fi
+  if (( primary_status != 0 && cleanup_status != 0 )); then
+    printf 'error: privileged integration failed (status=%s) and its exact project cleanup failed (status=%s)\n' "$primary_status" "$cleanup_status" >&2
+    return "$primary_status"
+  fi
+  if (( primary_status != 0 )); then
+    return "$primary_status"
+  fi
+  if (( cleanup_status != 0 )); then
+    printf 'error: privileged integration completed but its exact project cleanup failed (status=%s)\n' "$cleanup_status" >&2
+    return "$cleanup_status"
+  fi
+}
+
+run_privileged_oidc_browser_contract() {
+  local primary_status=0 cleanup_status=0
+  validate_privileged_secrets
+  check_compose "$PRIVILEGED_INTEGRATION_COMPOSE_FILE" privileged_integration_compose
+  if privileged_integration_compose run --rm --no-deps -T privileged-integration-test \
+    bash -ceu 'node apps/control-plane/test/oidc-contract/privileged-run.mjs'; then
+    :
+  else
+    primary_status=$?
+  fi
+  if cleanup_privileged_integration; then
+    :
+  else
+    cleanup_status=$?
+  fi
+  if (( primary_status != 0 && cleanup_status != 0 )); then
+    printf 'error: privileged OIDC browser contract failed (status=%s) and its exact project cleanup failed (status=%s)\n' "$primary_status" "$cleanup_status" >&2
+    return "$primary_status"
+  fi
+  if (( primary_status != 0 )); then
+    return "$primary_status"
+  fi
+  if (( cleanup_status != 0 )); then
+    printf 'error: privileged OIDC browser contract completed but its exact project cleanup failed (status=%s)\n' "$cleanup_status" >&2
+    return "$cleanup_status"
+  fi
+}
+
+cmd_integration() {
+  run_normal_integration
+  run_privileged_integration
+}
+
+cmd_privileged_integration() {
+  run_privileged_integration
+}
+
+cmd_build() {
+  validate_device_verifier_pepper
+  toolchain_run 'pnpm --filter @remoteops/control-plane build'
+}
+
+cmd_test() {
+  cmd_unit
+  cmd_integration
+}
+
+[[ $# -eq 1 ]] || [[ $# -eq 2 && "$1" == development-browser-test ]] || {
+  usage >&2
+  exit 2
+}
+
+case "$1" in
+  config) cmd_config ;;
+  provision-device-verifier-pepper) cmd_provision_device_verifier_pepper ;;
+  provision-heartbeat-certificates) cmd_provision_heartbeat_certificates ;;
+  rotate-heartbeat-certificates) cmd_rotate_heartbeat_certificates ;;
+  ca-certificate) cmd_ca_certificate ;;
+  import-operator-oidc-client-secret) cmd_import_operator_oidc_client_secret ;;
+  operator-authentication-config) cmd_operator_authentication_config ;;
+  heartbeat-contract) cmd_heartbeat_contract ;;
+  device-load) cmd_device_load ;;
+  oidc-contract) cmd_oidc_contract ;;
+  lock) cmd_lock ;;
+  install) cmd_install ;;
+  format) cmd_format ;;
+  format-check) cmd_format_check ;;
+  lint) cmd_lint ;;
+  static) cmd_static ;;
+  typecheck) cmd_typecheck ;;
+  unit) cmd_unit ;;
+  integration) cmd_integration ;;
+  privileged-integration) cmd_privileged_integration ;;
+  build) cmd_build ;;
+  development-start) cmd_development_start ;;
+  development-stop) cmd_development_stop ;;
+  development-logs) cmd_development_logs ;;
+  development-simulate-device) cmd_development_simulate_device ;;
+  development-demo) cmd_development_demo ;;
+  development-browser-test) cmd_development_browser_test "${2:-}" ;;
+  development-screenshots) cmd_development_screenshots ;;
+  test) cmd_test ;;
+  *) usage >&2; exit 2 ;;
+esac

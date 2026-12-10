@@ -1,0 +1,32 @@
+# Environment files and secrets
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+
+# JavaScript and TypeScript
+node_modules/
+.pnpm-store/
+dist/
+dist-contract/
+dist-dev/
+
+# Logs
+*.log
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Claude Code personal settings
+.claude/settings.local.json
+
+# Browser test results: failure screenshots (ADR-008).
+apps/control-plane/browser-test-results/

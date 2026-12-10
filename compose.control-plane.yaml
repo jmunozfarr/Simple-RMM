@@ -1,0 +1,56 @@
+name: remoteops-control-plane
+
+services:
+  integration-test:
+    image: "${REMOTEOPS_TOOLCHAIN_IMAGE:?The control-plane dispatcher must provide the pinned toolchain image.}"
+    pull_policy: never
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    user: "${REMOTEOPS_CONTROL_PLANE_TEST_UID:?The control-plane dispatcher must provide the client UID.}:${REMOTEOPS_CONTROL_PLANE_TEST_GID:?The control-plane dispatcher must provide the client GID.}"
+    working_dir: /workspace
+    environment:
+      HOME: /run/control-plane/home
+      XDG_CONFIG_HOME: /run/control-plane/home/.config
+      XDG_CACHE_HOME: /tmp/control-plane-cache
+      REMOTEOPS_RUNTIME_DATABASE_HOST: postgres
+      REMOTEOPS_RUNTIME_DATABASE_PORT: "5432"
+      REMOTEOPS_RUNTIME_DATABASE_NAME: remoteops
+      REMOTEOPS_RUNTIME_DATABASE_USER: remoteops_runtime
+      REMOTEOPS_RUNTIME_DATABASE_SECRET_FILE: /run/secrets/database-runtime/password
+    networks:
+      - database
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=64m
+      - /run/control-plane:mode=1777,noexec,nosuid,nodev,size=64m
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: runtime_password
+        target: /run/secrets/database-runtime
+        read_only: true
+        volume:
+          nocopy: true
+    # The test verifier uses an in-memory fixture; no production pepper is mounted.
+
+# ADR-011: the role passwords live in Docker named volumes that
+# `./scripts/database provision` creates and labels. They are external, so
+# `down --volumes` never removes them.
+volumes:
+  runtime_password:
+    external: true
+    name: remoteops-secret-database-runtime
+
+networks:
+  database:
+    external: true
+    name: "${REMOTEOPS_DATABASE_NETWORK_NAME:?The control-plane dispatcher must provide the external database network name.}"

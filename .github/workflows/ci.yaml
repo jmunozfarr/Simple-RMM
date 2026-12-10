@@ -1,0 +1,128 @@
+# Continuous integration (ADR-011). Each step runs one repository script, in
+# the order documented in docs/operations/development-workflow.md. Every
+# secret the run needs is generated in the runner's Docker volumes and
+# disappears with the runner.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The whole history, for the secret scan. On a pull request, HEAD is the
+      # merge commit and HEAD^1 its base.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # The Compose contract checks read `docker compose config --format json`.
+      # The runner's Compose (v2.38.2, compose-go v2.7.1) omits
+      # `create_host_path: false` from it; Compose v5 renders it, as on the
+      # development PC. The user plugin directory takes precedence over the
+      # runner's plugin.
+      - name: Install Docker Compose v5.8.0
+        env:
+          COMPOSE_VERSION: v5.8.0
+          COMPOSE_SHA256: b8840f5008c447f41fce0a57ae3adeab42c89b1eb6e6012524bcabbfb4ffbaf6
+        run: |
+          download="$RUNNER_TEMP/docker-compose"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --output "$download" \
+            "https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-x86_64"
+          printf '%s  %s\n' "$COMPOSE_SHA256" "$download" | sha256sum --check --strict
+          install -D -m 0755 "$download" "$HOME/.docker/cli-plugins/docker-compose"
+          actual="$(docker compose version --short)"
+          [[ "${actual#v}" == "${COMPOSE_VERSION#v}" ]] || { printf 'expected Compose %s, got %s\n' "$COMPOSE_VERSION" "$actual" >&2; exit 1; }
+
+      # The runner's Engine differs from the development PC's.
+      - name: Docker versions
+        run: |
+          docker version --format 'Docker Engine {{.Server.Version}}'
+          docker compose version
+
+      # The heartbeat contract keeps its fixtures under ~/.local/share, which a
+      # desktop account has and a fresh runner account may lack. The listing
+      # records what the runner had.
+      - name: Prepare the runner account
+        run: |
+          ls -ld "$HOME" "$HOME/.local" "$HOME/.local/share" || true
+          (umask 022 && mkdir -p "$HOME/.local/share")
+          ls -ld "$HOME/.local" "$HOME/.local/share"
+
+      - name: ./scripts/dev config
+        run: ./scripts/dev config
+      - name: ./scripts/dev build
+        run: ./scripts/dev build
+      - name: ./scripts/dev versions
+        run: ./scripts/dev versions
+      - name: ./scripts/control-plane provision-device-verifier-pepper
+        run: ./scripts/control-plane provision-device-verifier-pepper
+      - name: ./scripts/control-plane install
+        run: ./scripts/control-plane install
+      - name: ./scripts/infra start
+        run: ./scripts/infra start
+      - name: ./scripts/database provision
+        run: ./scripts/database provision
+      - name: ./scripts/database migrate
+        run: ./scripts/database migrate
+      - name: ./scripts/control-plane provision-heartbeat-certificates
+        run: ./scripts/control-plane provision-heartbeat-certificates
+
+      - name: ./scripts/dev secret-scan
+        run: ./scripts/dev secret-scan
+      - name: ./scripts/control-plane format-check
+        run: ./scripts/control-plane format-check
+      - name: ./scripts/control-plane lint
+        run: ./scripts/control-plane lint
+      - name: ./scripts/control-plane static
+        run: ./scripts/control-plane static
+      - name: ./scripts/control-plane typecheck
+        run: ./scripts/control-plane typecheck
+      - name: ./scripts/control-plane unit
+        run: ./scripts/control-plane unit
+      - name: ./scripts/control-plane integration
+        run: ./scripts/control-plane integration
+      - name: ./scripts/control-plane build
+        run: ./scripts/control-plane build
+      - name: ./scripts/control-plane oidc-contract
+        run: ./scripts/control-plane oidc-contract
+      - name: ./scripts/control-plane heartbeat-contract
+        run: ./scripts/control-plane heartbeat-contract
+
+      # `database validate` goes last: it uses the PostgreSQL of the setup, which
+      # the cleanups and resets of the other two must leave alone.
+      - name: ./scripts/dev validate
+        run: ./scripts/dev validate
+      - name: ./scripts/infra validate
+        run: ./scripts/infra validate
+      - name: ./scripts/database validate
+        run: ./scripts/database validate
+
+      # Last, the one command for a first look, as a visitor runs it. The
+      # database is fresh, so the demo also adds its sample jobs and incidents.
+      - name: ./scripts/dev demo
+        run: ./scripts/dev demo
+
+      # The pull request's changes: from the base to the merge commit.
+      - name: git diff --check
+        if: github.event_name == 'pull_request'
+        run: git diff --check HEAD^1 HEAD

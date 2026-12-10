@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# The local PostgreSQL, in its own Compose project (ADR-010), and its bootstrap
+# password, in a volume of its own (ADR-011).
+
+readonly ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+readonly COMPOSE_FILE="$ROOT/compose.infrastructure.yaml"
+readonly ACCOUNT_UID="$(id -u)"
+readonly ACCOUNT_GID="$(id -g)"
+readonly TOOLCHAIN_IMAGE='remoteops-toolchain:local'
+readonly SECRET_VOLUME_IMAGE="$TOOLCHAIN_IMAGE"
+readonly -a CHECK_COMPOSE_IMAGES=('postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818')
+readonly PASSWORD_GENERATOR="node -e 'process.stdout.write(require(\"node:crypto\").randomBytes(32).toString(\"hex\"))'"
+readonly PASSWORD_FILE='/run/secrets/postgres-bootstrap/password'
+readonly -a LABELS=(
+  com.docker.compose.project
+  io.remoteops.owner
+  io.remoteops.component
+  io.remoteops.resource
+  io.remoteops.postgres.image-baseline
+  io.remoteops.postgres.auth-baseline
+)
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+source "$ROOT/scripts/lib/secret-volume.sh"
+source "$ROOT/scripts/lib/check-compose.sh"
+
+usage() {
+  printf '%s\n' 'usage: ./scripts/infra {config|start|health|status|logs|stop|clean|validate|reset --confirm-destructive-reset}'
+}
+
+# `validate` runs the commands on a disposable project. No argument or variable of
+# the caller selects it.
+use_project() {
+  selected="$1"
+  case "$selected" in
+    development)
+      project=remoteops-infrastructure
+      network=database
+      password_volume=remoteops-secret-postgres-bootstrap
+      password_resource=postgres-bootstrap
+      ;;
+    validation)
+      project=remoteops-infrastructure-validation
+      network=remoteops-infrastructure-validation-database
+      password_volume=remoteops-validation-secret-postgres-bootstrap
+      password_resource=validation-postgres-bootstrap
+      ;;
+    *) die "there is no ${selected} project" ;;
+  esac
+  container="${project}-postgres-1"
+  data_volume="${project}_postgres_data"
+}
+
+compose() {
+  env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_PATH_SEPARATOR \
+    REMOTEOPS_POSTGRES_SECRET_VOLUME="$password_volume" \
+    REMOTEOPS_INFRA_DATABASE_NETWORK_NAME="$network" \
+    docker compose --project-name "$project" --project-directory "$ROOT" -f "$COMPOSE_FILE" "$@"
+}
+
+# Whether the project has this container, network or volume. Stops the command if
+# Docker fails, or if what has that name lacks the labels of the Compose file.
+exists() {
+  local kind="$1" name="$2" resource="$3" names labels column=.Name field=.Labels baselines='|'
+  local -a all=()
+
+  case "$kind" in
+    container) column=.Names field=.Config.Labels all=(--all) ;;
+    volume) baselines='18.4-bookworm|tcp-scram-v1' ;;
+  esac
+  names="$(docker "$kind" ls "${all[@]}" --format "{{${column}}}")" || die "Docker cannot list its ${kind}s"
+  grep -Fqx -- "$name" <<<"$names" || return 1
+  labels="$(docker "$kind" inspect --format "{{with ${field}}}$(printf '{{index . "%s"}}|' "${LABELS[@]}"){{end}}" "$name")" ||
+    die "Docker cannot inspect the ${kind} ${name}"
+  [[ "$labels" == "${project}|infrastructure|postgres|${resource}|${baselines}|" ]] ||
+    die "the ${kind} ${name} is not from RemoteOps' PostgreSQL; inspect it"
+}
+
+has_container() { exists container "$container" postgres-container; }
+has_network() { exists network "$network" database-network; }
+has_data() { exists volume "$data_volume" postgres-data; }
+
+has_password_volume() {
+  local state=0
+  secret_volume_state "$password_volume" "$password_resource" || state=$?
+  ((state < 2)) || die "Docker failed, or the volume ${password_volume} is not from RemoteOps' PostgreSQL; inspect it"
+  return "$state"
+}
+
+has_password() {
+  local metadata
+  has_password_volume || return 1
+  metadata="$(secret_volume_file_metadata "$password_volume" password)" || die 'the password of PostgreSQL cannot be inspected'
+  [[ "$metadata" != absent ]] || return 1
+  [[ "$metadata" == "${ACCOUNT_UID}|${ACCOUNT_GID}|400|1|64|regular file" ]] || die 'the password file of PostgreSQL is not as it was created; inspect it'
+}
+
+# Never replaces a password, and never creates one for data that already exists.
+ensure_password() {
+  local result
+  if has_password; then return; fi
+  if has_data; then
+    die "PostgreSQL has data but no password in ${password_volume}. Restore it, or delete the data with ./scripts/infra reset --confirm-destructive-reset"
+  fi
+  secret_volume_ensure "$password_volume" "$password_resource" || die 'the password volume of PostgreSQL cannot be created'
+  result="$(secret_volume_publish "$password_volume" password generate "$ACCOUNT_UID" "$ACCOUNT_GID" 400 64 64 "$PASSWORD_GENERATOR" </dev/null)" &&
+    [[ "$result" == generated ]] || die 'the password of PostgreSQL cannot be generated'
+}
+
+sql() {
+  docker exec "$container" psql -X -U remoteops_local_admin -d remoteops -v ON_ERROR_STOP=1 -Atc "$1"
+}
+
+# Connects over TCP with the password in a file of the container.
+connect() {
+  docker exec "$container" sh -ceu '
+    umask 077
+    passfile="$(mktemp /run/.remoteops-pgpass.XXXXXXXX)"
+    trap "rm -f -- \"$passfile\"" EXIT HUP INT TERM
+    printf "127.0.0.1:5432:remoteops:remoteops_local_admin:%s\n" "$(cat -- "$1")" >"$passfile"
+    PGPASSFILE="$passfile" PGCONNECT_TIMEOUT=5 timeout 8 psql -X -w -h 127.0.0.1 -U remoteops_local_admin -d remoteops -c "SELECT 1"
+  ' sh "$1" >/dev/null 2>&1
+}
+
+# ADR-010: as PostgreSQL reads its access rules, every TCP connection needs the
+# password. Then one connection proves that the password works.
+check_access() {
+  local is_protected
+  is_protected="$(sql "
+    SELECT bool_and(error IS NULL AND file_name = current_setting('hba_file')
+        AND (type = 'local' OR auth_method IN ('scram-sha-256', 'reject')))
+      AND bool_or(type LIKE 'host%' AND auth_method = 'scram-sha-256')
+    FROM pg_hba_file_rules")" || return 1
+  [[ "$is_protected" == t ]] || { printf '%s\n' 'error: PostgreSQL has access rules that are broken or do not ask for the password' >&2; return 1; }
+  connect "$PASSWORD_FILE" || { printf '%s\n' 'error: PostgreSQL does not accept its password' >&2; return 1; }
+  printf '%s\n' 'PostgreSQL is healthy and asks for its password.'
+}
+
+cmd_start() {
+  ensure_password
+  # Compose would reuse whatever has these names.
+  has_container || true
+  has_network || true
+  has_data || true
+  # Compose offers to recreate a volume that differs from its file. Without
+  # standard input, the answer is always no.
+  compose up --detach --wait --wait-timeout 90 postgres </dev/null || die 'PostgreSQL did not become healthy; see ./scripts/infra logs'
+  if ! check_access; then
+    compose stop postgres
+    die 'PostgreSQL was stopped; its data and password are kept'
+  fi
+}
+
+cmd_health() {
+  has_password || die 'PostgreSQL has no password; run ./scripts/infra start'
+  has_container || die 'PostgreSQL has no container; run ./scripts/infra start'
+  [[ "$(docker container inspect --format '{{.State.Running}} {{.State.Health.Status}}' "$container")" == 'true healthy' ]] ||
+    die 'PostgreSQL is stopped or unhealthy; run ./scripts/infra start'
+  check_access
+}
+
+cmd_stop() {
+  compose stop postgres
+  printf '%s\n' 'PostgreSQL is stopped; its data and password are kept.'
+}
+
+# Stops the command while other containers, such as the development server, use
+# PostgreSQL.
+refuse_users() {
+  local users
+  users="$(
+    docker ps --format '{{.Names}}' --filter "network=${network}" &&
+      docker ps --all --format '{{.Names}}' --filter "volume=${data_volume}" &&
+      docker ps --all --format '{{.Names}}' --filter "volume=${password_volume}"
+  )" || die 'Docker cannot list the containers that use PostgreSQL'
+  users="$(sort -u <<<"$users" | grep -Fvx -e "$container" -e '' | paste -sd ' ')" || true
+  [[ -z "$users" ]] || die "other containers use PostgreSQL; stop them first: ${users}"
+}
+
+cmd_clean() {
+  refuse_users
+  if has_container; then
+    [[ "$(docker container inspect --format '{{.State.Running}}' "$container")" == false ]] || die 'PostgreSQL is running; run ./scripts/infra stop first'
+    docker container rm "$container" >/dev/null
+  fi
+  if has_network; then docker network rm "$network" >/dev/null; fi
+  printf '%s\n' 'The container and the network of PostgreSQL are removed; its data and password are kept.'
+}
+
+# Every check comes before the first deletion. The password goes last, so that data
+# never stays without it. The caller names the project: `validate` must never
+# delete the development one.
+cmd_reset() {
+  local target
+  local -a targets=()
+
+  [[ "$1" == "$selected" ]] || die "reset is for the ${1} project, but the ${selected} one is selected"
+  if has_container; then targets+=("container $container"); fi
+  if has_network; then targets+=("network $network"); fi
+  if has_data; then targets+=("volume $data_volume"); fi
+  if has_password_volume; then targets+=("volume $password_volume"); fi
+  refuse_users
+  for target in "${targets[@]}"; do
+    printf 'Removing the %s\n' "$target"
+    if [[ "$target" == container* ]]; then docker container stop "$container" >/dev/null; fi
+    docker "${target%% *}" rm "${target#* }" >/dev/null || die "Docker cannot remove the ${target}; run the reset again"
+  done
+  printf '%s\n' 'PostgreSQL, its data and its password are removed. The next start creates new ones.'
+}
+
+# The rest is `validate`: the commands above, with a real PostgreSQL.
+
+refuses() {
+  local reason="$1" output
+  shift
+  if output="$("$@" 2>&1)"; then die "validation: $* was accepted, not refused with: ${reason}"; fi
+  [[ "$output" == *"$reason"* ]] || die "validation: $* was refused with: ${output}, not with: ${reason}"
+}
+
+# Something else has one of the project's names: no command uses it or removes it.
+refuses_foreign() {
+  local kind="$1" name="$2"
+  shift 2
+  docker "$kind" create --label "com.docker.compose.project=${project}" "$@" >/dev/null
+  refuses "the ${kind} ${name} is not from RemoteOps" cmd_start
+  refuses "the ${kind} ${name} is not from RemoteOps" cmd_reset validation
+  docker "$kind" rm "$name" >/dev/null || die "validation: the foreign ${kind} was removed"
+}
+
+# Another container uses the network or a volume: nothing is removed.
+refuses_user() {
+  docker run --detach --pull never --name "${project}-user" --label "com.docker.compose.project=${project}" "$@" "$TOOLCHAIN_IMAGE" sleep infinity >/dev/null
+  refuses "stop them first: ${project}-user" cmd_clean
+  refuses "stop them first: ${project}-user" cmd_reset validation
+  docker container rm --force "${project}-user" >/dev/null
+}
+
+# By label, so that it also removes what an interrupted run left.
+remove_validation_project() {
+  local label=label=com.docker.compose.project=remoteops-infrastructure-validation
+  docker container ls --all --quiet --filter "$label" | xargs --no-run-if-empty docker container rm --force --volumes
+  docker network ls --quiet --filter "$label" | xargs --no-run-if-empty docker network rm
+  docker volume ls --quiet --filter "$label" | xargs --no-run-if-empty docker volume rm
+  docker volume ls --quiet --filter label=io.remoteops.resource=validation-postgres-bootstrap | xargs --no-run-if-empty docker volume rm
+} >/dev/null
+
+project_state() {
+  docker container inspect --format '{{.Id}} {{.State.Status}} {{.State.StartedAt}}' "$container"
+  docker network inspect --format '{{.Id}}' "$network"
+  docker volume inspect --format '{{.Name}} {{.CreatedAt}}' "$data_volume" "$password_volume"
+} 2>&1
+
+cmd_validate() {
+  local development password hba output
+
+  development="$(project_state)" || true
+  use_project validation
+  remove_validation_project
+  trap remove_validation_project EXIT
+
+  printf '%s\n' '== The password and the access rules'
+  cmd_start
+  cmd_health
+  if connect /dev/null; then die 'validation: PostgreSQL accepted a connection without a password'; fi
+  if connect /etc/hostname; then die 'validation: PostgreSQL accepted a wrong password'; fi
+  password="$(docker exec "$container" cat "$PASSWORD_FILE")"
+  [[ "$password" =~ ^[0-9a-f]{64}$ ]] || die 'validation: the password is not 32 bytes in hexadecimal'
+  [[ "$(docker container inspect "$container")$(docker container logs "$container" 2>&1)" != *"$password"* ]] || die 'validation: Docker shows the password'
+  hba="$(sql 'SHOW hba_file')"
+  docker exec --user postgres "$container" sed -i '1i host all all all trust' "$hba"
+  refuses 'do not ask for the password' cmd_health
+  refuses 'its data and password are kept' cmd_start
+  [[ "$(docker container inspect --format '{{.State.Running}}' "$container")" == false ]] || die 'validation: start left PostgreSQL running without protection'
+  docker container start "$container" >/dev/null
+  docker exec --user postgres "$container" sed -i 1d "$hba"
+  cmd_start
+
+  printf '%s\n' '== Stop and clean keep the data and the password'
+  sql 'CREATE TABLE kept ()' >/dev/null
+  refuses 'run ./scripts/infra stop first' cmd_clean
+  cmd_stop
+  refuses 'is stopped or unhealthy' cmd_health
+  cmd_clean
+  cmd_start
+  sql 'DROP TABLE kept' >/dev/null
+  [[ "$(docker exec "$container" cat "$PASSWORD_FILE")" == "$password" ]] || die 'validation: the password changed'
+
+  printf '%s\n' '== Reset removes everything, once nothing else uses it'
+  refuses_user --network "$network"
+  refuses_user --network none --mount "type=volume,src=${data_volume},dst=/mnt,readonly"
+  refuses_user --network none --mount "type=volume,src=${password_volume},dst=/mnt,readonly"
+  cmd_health
+  refuses 'reset is for the development project' cmd_reset development
+  sql "ALTER ROLE remoteops_local_admin PASSWORD 'changed'" >/dev/null
+  refuses 'does not accept its password' cmd_health
+  output="$(cmd_reset validation)"
+  [[ "$output" == *"volume ${password_volume}"$'\n'PostgreSQL* ]] || die 'validation: reset did not remove the password last'
+  if has_container || has_network || has_data || has_password_volume; then die 'validation: reset left something'; fi
+
+  printf '%s\n' '== A missing password is not replaced, and nothing foreign is touched'
+  ensure_password
+  compose create postgres </dev/null
+  cmd_clean
+  refuses_foreign container "$container" --name "$container" "$TOOLCHAIN_IMAGE"
+  refuses_foreign network "$network" "$network"
+  has_password || die 'validation: a refused reset removed the password'
+  docker volume rm "$password_volume" >/dev/null
+  refuses 'PostgreSQL has data but no password' cmd_start
+  if has_password_volume; then die 'validation: start created a password for existing data'; fi
+  secret_volume_ensure "$password_volume" "$password_resource"
+  printf '%064d' 0 | secret_volume_publish "$password_volume" password import "$ACCOUNT_UID" "$ACCOUNT_GID" 444 64 64 false >/dev/null
+  refuses 'is not as it was created' cmd_start
+  docker volume rm "$password_volume" >/dev/null
+  refuses_foreign volume "$password_volume" "$password_volume"
+  has_data || die 'validation: a refused reset removed the data'
+  cmd_reset validation
+  ensure_password
+  # From before the labels of its version and access rules (ADR-010).
+  refuses_foreign volume "$data_volume" --label io.remoteops.owner=infrastructure --label io.remoteops.component=postgres --label io.remoteops.resource=postgres-data "$data_volume"
+
+  use_project development
+  [[ "$(project_state)" == "$development" ]] || die 'validation: the development PostgreSQL changed'
+  printf '%s\n' 'Infrastructure validation passed.'
+}
+
+[[ "$ACCOUNT_UID" != 0 ]] || die 'run ./scripts/infra as a normal user, not as root'
+use_project development
+case "$*" in
+  config)
+    check_compose "$COMPOSE_FILE" compose
+    printf '%s\n' 'The Compose file of PostgreSQL is valid; nothing was created.'
+    ;;
+  start | validate)
+    check_compose "$COMPOSE_FILE" compose
+    "cmd_$1"
+    ;;
+  health | stop | clean) "cmd_$1" ;;
+  status) compose ps postgres ;;
+  logs) compose logs --tail 200 postgres ;;
+  'reset --confirm-destructive-reset') cmd_reset development ;;
+  reset*) die 'reset deletes the data and the password of PostgreSQL. To confirm it: ./scripts/infra reset --confirm-destructive-reset' ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

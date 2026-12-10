@@ -1,0 +1,275 @@
+name: remoteops-development
+
+# Local development control plane (ADR-011), started by `./scripts/dev up`.
+# It runs the development entrypoint from dist-dev/, never the production image
+# path, and is published only on loopback.
+services:
+  control-plane:
+    image: "${REMOTEOPS_TOOLCHAIN_IMAGE:?The control-plane dispatcher must provide the pinned toolchain image.}"
+    pull_policy: never
+    init: true
+    read_only: true
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: "1.0"
+    user: "${REMOTEOPS_CONTROL_PLANE_UID:?The development dispatcher must provide the caller UID.}:${REMOTEOPS_CONTROL_PLANE_GID:?The development dispatcher must provide the caller GID.}"
+    working_dir: /workspace
+    command:
+      - node
+      - apps/control-plane/dist-dev/dev/server.js
+    environment:
+      HOME: /run/control-plane/home
+      XDG_CONFIG_HOME: /run/control-plane/home/.config
+      XDG_CACHE_HOME: /tmp/control-plane-cache
+      REMOTEOPS_DEVELOPMENT_ENVIRONMENT: local
+      REMOTEOPS_DEVELOPMENT_ORIGIN: "https://localhost:${REMOTEOPS_DEVELOPMENT_HOST_PORT:?The development dispatcher must provide the loopback port.}"
+      REMOTEOPS_RUNTIME_DATABASE_HOST: postgres
+      REMOTEOPS_RUNTIME_DATABASE_PORT: "5432"
+      REMOTEOPS_RUNTIME_DATABASE_NAME: remoteops
+      REMOTEOPS_RUNTIME_DATABASE_USER: remoteops_runtime
+      REMOTEOPS_RUNTIME_DATABASE_SECRET_FILE: /run/secrets/database-runtime/password
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          const net = require("node:net"); const socket = net.createConnection({ host: "127.0.0.1", port: 8443 }); const fail = () => process.exit(1); socket.setTimeout(1000, fail); socket.once("error", fail); socket.once("connect", () => socket.end());
+      interval: 1s
+      timeout: 2s
+      retries: 30
+      start_period: 1s
+    ports:
+      - name: development-https
+        target: 8443
+        published: "${REMOTEOPS_DEVELOPMENT_HOST_PORT:?The development dispatcher must provide the loopback port.}"
+        host_ip: "127.0.0.1"
+        protocol: tcp
+    networks:
+      - loopback
+      - database
+      - device
+      - browser
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=64m
+      - /run/control-plane:mode=1777,noexec,nosuid,nodev,size=64m
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: device_verifier_pepper
+        target: /run/secrets/device-verifier-pepper
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: heartbeat_tls_server
+        target: /run/secrets/heartbeat-tls-server
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: runtime_password
+        target: /run/secrets/database-runtime
+        read_only: true
+        volume:
+          nocopy: true
+
+  # `./scripts/dev simulate-device` runs this one-off service. It reaches only the
+  # control plane, over the internal device network, and verifies its TLS
+  # certificate with the development CA.
+  device-simulator:
+    image: "${REMOTEOPS_TOOLCHAIN_IMAGE:?The control-plane dispatcher must provide the pinned toolchain image.}"
+    pull_policy: never
+    init: true
+    read_only: true
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: "0.5"
+    user: "${REMOTEOPS_CONTROL_PLANE_UID:?The development dispatcher must provide the caller UID.}:${REMOTEOPS_CONTROL_PLANE_GID:?The development dispatcher must provide the caller GID.}"
+    working_dir: /workspace
+    command:
+      - node
+      - apps/control-plane/dist-dev/dev/simulate-device.js
+    environment:
+      HOME: /run/device-simulator/home
+      XDG_CONFIG_HOME: /run/device-simulator/home/.config
+      XDG_CACHE_HOME: /tmp/device-simulator-cache
+    networks:
+      - device
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=32m
+      - /run/device-simulator:mode=1777,noexec,nosuid,nodev,size=32m
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: heartbeat_tls_ca
+        target: /run/secrets/heartbeat-tls-ca
+        read_only: true
+        volume:
+          nocopy: true
+
+  # `./scripts/dev demo` starts this service in the background (ADR-011): one
+  # simulated device on each seeded asset, enrolled through the control plane's
+  # own routes, and some sample activity. Like the simulator, it reaches only
+  # the control plane, over the internal device network, its only secret is the
+  # development CA certificate, and the material and credentials stay in its
+  # memory. It is healthy once every device has completed its first cycle.
+  demo-devices:
+    image: "${REMOTEOPS_TOOLCHAIN_IMAGE:?The control-plane dispatcher must provide the pinned toolchain image.}"
+    pull_policy: never
+    init: true
+    read_only: true
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: "0.5"
+    user: "${REMOTEOPS_CONTROL_PLANE_UID:?The development dispatcher must provide the caller UID.}:${REMOTEOPS_CONTROL_PLANE_GID:?The development dispatcher must provide the caller GID.}"
+    working_dir: /workspace
+    command:
+      - node
+      - apps/control-plane/dist-dev/dev/demo-devices.js
+    environment:
+      HOME: /run/demo-devices/home
+      XDG_CONFIG_HOME: /run/demo-devices/home/.config
+      XDG_CACHE_HOME: /tmp/demo-devices-cache
+      REMOTEOPS_DEVELOPMENT_ORIGIN: "https://localhost:${REMOTEOPS_DEVELOPMENT_HOST_PORT:?The development dispatcher must provide the loopback port.}"
+    healthcheck:
+      test:
+        - CMD
+        - test
+        - -f
+        - /run/demo-devices/ready
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 3m
+      start_interval: 1s
+    networks:
+      - device
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=32m
+      - /run/demo-devices:mode=1777,noexec,nosuid,nodev,size=32m
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: heartbeat_tls_ca
+        target: /run/secrets/heartbeat-tls-ca
+        read_only: true
+        volume:
+          nocopy: true
+
+  # `./scripts/dev browser-test` runs this one-off service (ADR-008):
+  # Playwright with Chromium, Firefox and WebKit, from the official image
+  # pinned by digest. It reaches only the control plane, over the internal
+  # browser network, and holds no secret. Its test setup forwards
+  # localhost:<port> to the control plane, so the browsers use the origin that a
+  # person uses and the exact-origin check is the real one. Only the results
+  # folder is writable.
+  browser-test:
+    image: "mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579"
+    pull_policy: never
+    init: true
+    read_only: true
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Measured peaks: Chromium 120, Firefox 168, WebKit 165 processes and
+    # threads; 256 keeps a margin and still caps runaway growth.
+    pids_limit: 256
+    mem_limit: 2g
+    cpus: "2.0"
+    shm_size: 1g
+    user: "${REMOTEOPS_CONTROL_PLANE_UID:?The development dispatcher must provide the caller UID.}:${REMOTEOPS_CONTROL_PLANE_GID:?The development dispatcher must provide the caller GID.}"
+    working_dir: /workspace/apps/control-plane
+    entrypoint:
+      - node
+      - node_modules/@playwright/test/cli.js
+      - test
+      - --config
+      - test/browser/playwright.config.ts
+    environment:
+      HOME: /run/browser-test/home
+      XDG_CONFIG_HOME: /run/browser-test/home/.config
+      XDG_CACHE_HOME: /tmp/browser-test-cache
+      REMOTEOPS_BROWSER_TEST_ORIGIN: "https://localhost:${REMOTEOPS_DEVELOPMENT_HOST_PORT:?The development dispatcher must provide the loopback port.}"
+      REMOTEOPS_BROWSER_TEST_TARGET: control-plane:8443
+    networks:
+      - browser
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=512m
+      - /run/browser-test:mode=1777,noexec,nosuid,nodev,size=256m
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./apps/control-plane/browser-test-results
+        target: /workspace/apps/control-plane/browser-test-results
+        bind:
+          create_host_path: false
+
+# ADR-011: secrets in Docker named volumes that `./scripts/control-plane`
+# creates and labels. They are external, so `down --volumes` never removes them.
+volumes:
+  runtime_password:
+    external: true
+    name: remoteops-secret-database-runtime
+  device_verifier_pepper:
+    external: true
+    name: remoteops-secret-device-verifier-pepper
+  heartbeat_tls_server:
+    external: true
+    name: remoteops-secret-heartbeat-tls-server
+  heartbeat_tls_ca:
+    external: true
+    name: remoteops-heartbeat-tls-ca
+
+networks:
+  # Docker publishes ports only through a non-internal network. Masquerading is
+  # off, so the container cannot open outbound connections through it.
+  loopback:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  database:
+    external: true
+    name: "${REMOTEOPS_DATABASE_NETWORK_NAME:?The development dispatcher must provide the external database network name.}"
+  device:
+    internal: true
+  # ADR-008: the browser tests reach the control plane, and nothing else.
+  browser:
+    internal: true

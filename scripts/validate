@@ -1,0 +1,394 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+readonly ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
+readonly PROJECT="remoteops-toolchain"
+readonly PROBE_PROJECT="remoteops-toolchain-reset-probe"
+readonly NORMAL_IMAGE="remoteops-toolchain:local"
+readonly PROBE_IMAGE="remoteops-toolchain-reset-probe:local"
+readonly ENV_FILE="${ROOT}/.env"
+readonly VOLUMES=(pnpm_store)
+declare -Ar VOLUME_RESOURCES=(
+  [pnpm_store]='pnpm-store-cache'
+)
+readonly PROBE_FILE=".remoteops-toolchain-ownership-probe-${RANDOM}${RANDOM}"
+readonly MALICIOUS_COLLISION_VERSION=$'validation|toolchain|container-toolchain\ncollision'
+
+container_id=''
+probe_started=false
+cleanup_complete=false
+collision_container_ids=()
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+compose() {
+  env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_PATH_SEPARATOR \
+    -u LOCAL_UID -u LOCAL_GID \
+    REMOTEOPS_TOOLCHAIN_IMAGE="$NORMAL_IMAGE" \
+    docker compose --project-name "$PROJECT" --project-directory "$ROOT" \
+      --env-file "$ENV_FILE" -f "$ROOT/compose.yaml" "$@"
+}
+
+compose_probe() {
+  env -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_PATH_SEPARATOR \
+    -u LOCAL_UID -u LOCAL_GID \
+    REMOTEOPS_TOOLCHAIN_IMAGE="$PROBE_IMAGE" \
+    docker compose --project-name "$PROBE_PROJECT" --project-directory "$ROOT" \
+      --env-file "$ENV_FILE" -f "$ROOT/compose.yaml" "$@"
+}
+
+runtime_prelude() {
+  printf '%s' 'umask 077; mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"; chmod 700 "$HOME" "$XDG_CONFIG_HOME"'
+}
+
+volume_name() {
+  printf '%s_%s\n' "$1" "$2"
+}
+
+volume_identity() {
+  docker volume inspect --format '{{.Name}}|{{.CreatedAt}}' "$(volume_name "$1" "$2")"
+}
+
+verify_volume() {
+  local project="$1" logical="$2" volume labels
+  volume="$(volume_name "$project" "$logical")"
+  labels="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.volume"}}|{{index .Labels "io.remoteops.owner"}}|{{index .Labels "io.remoteops.resource"}}' "$volume")"
+  [[ "$labels" == "${project}|${logical}|toolchain|${VOLUME_RESOURCES[$logical]}" ]] || die "unexpected cache labels for ${volume}: ${labels}"
+}
+
+network_name() {
+  printf '%s_default\n' "$1"
+}
+
+network_identity() {
+  docker network inspect --format '{{.Id}}' "$(network_name "$1")"
+}
+
+verify_network() {
+  local project="$1" network labels
+  network="$(network_name "$project")"
+  labels="$(docker network inspect --format '{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.network"}}|{{index .Labels "io.remoteops.owner"}}|{{index .Labels "io.remoteops.resource"}}' "$network")"
+  [[ "$labels" == "${project}|default|toolchain|default-network" ]] || die "unexpected network labels for ${network}: ${labels}"
+}
+
+image_identity() {
+  docker image inspect --format '{{.Id}}' "$1"
+}
+
+verify_image() {
+  local image="$1" labels
+  labels="$(docker image inspect --format '{{index .Config.Labels "io.remoteops.owner"}}|{{index .Config.Labels "io.remoteops.component"}}' "$image")"
+  [[ "$labels" == 'toolchain|container-toolchain' ]] || die "unexpected toolchain image labels for ${image}: ${labels}"
+}
+
+verify_container_ownership() {
+  local container="$1" expected_project="$2" template
+  template='{{ $labels := .Config.Labels }}{{ if and (eq (index $labels "com.docker.compose.project") "'"$expected_project"'") (eq (index $labels "com.docker.compose.service") "toolchain") (eq (index $labels "io.remoteops.owner") "toolchain") (eq (index $labels "io.remoteops.component") "container-toolchain") }}{{ with index $labels "com.docker.compose.version" }}verified{{ end }}{{ end }}'
+  [[ "$(docker inspect --format "$template" "$container")" == 'verified' ]] || die "unexpected ownership labels for container: ${container}"
+}
+
+assert_collision_containers_exist() {
+  local container
+  for container in "${collision_container_ids[@]}"; do
+    docker inspect "$container" >/dev/null 2>&1 || die "collision container was unexpectedly removed: ${container}"
+    [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == 'false' ]] || die "collision container unexpectedly started: ${container}"
+  done
+}
+
+verify_collision_container() {
+  local container="$1" expected_owner="$2" expected_component="$3" template
+  template='{{ $labels := .Config.Labels }}{{ if and (eq (index $labels "com.docker.compose.project") "'"$PROBE_PROJECT"'") (eq (index $labels "com.docker.compose.service") "toolchain") (eq (index $labels "io.remoteops.owner") "'"$expected_owner"'") (eq (index $labels "io.remoteops.component") "'"$expected_component"'") }}{{ with index $labels "com.docker.compose.version" }}created{{ end }}{{ end }}'
+  [[ "$(docker inspect --format "$template" "$container")" == 'created' ]] || die "collision container labels were not created as expected: ${container}"
+}
+
+cleanup_collision_containers() {
+  local failure=0 container
+  for container in "${collision_container_ids[@]}"; do
+    if docker inspect "$container" >/dev/null 2>&1; then
+      if ! docker rm -f "$container" >/dev/null; then
+        printf 'error: failed to remove collision validation container: %s\n' "$container" >&2
+        failure=1
+      fi
+    fi
+    if docker inspect "$container" >/dev/null 2>&1; then
+      printf 'error: collision validation container remains: %s\n' "$container" >&2
+      failure=1
+    fi
+  done
+  return "$failure"
+}
+
+assert_probe_resources_unchanged() {
+  local logical
+  for logical in "${VOLUMES[@]}"; do
+    [[ "${probe_cache_before[$logical]}" == "$(volume_identity "$PROBE_PROJECT" "$logical")" ]] || die "probe cache changed during collision refusal: ${logical}"
+  done
+  [[ "$probe_network_before" == "$(network_identity "$PROBE_PROJECT")" ]] || die 'probe network changed during collision refusal'
+  [[ "$probe_image_before" == "$(image_identity "$PROBE_IMAGE")" ]] || die 'probe image changed during collision refusal'
+}
+
+probe_absent() {
+  local failure=0 container logical
+  mapfile -t containers < <(docker ps --all --quiet --filter "label=com.docker.compose.project=${PROBE_PROJECT}" --filter 'label=com.docker.compose.service=toolchain')
+  for container in "${containers[@]}"; do
+    [[ -z "$container" ]] || { printf 'error: disposable probe container remains: %s\n' "$container" >&2; failure=1; }
+  done
+  for logical in "${VOLUMES[@]}"; do
+    if docker volume inspect "$(volume_name "$PROBE_PROJECT" "$logical")" >/dev/null 2>&1; then
+      printf 'error: disposable probe cache volume remains: %s\n' "$logical" >&2
+      failure=1
+    fi
+  done
+  if docker image inspect "$PROBE_IMAGE" >/dev/null 2>&1; then
+    printf 'error: disposable probe image remains: %s\n' "$PROBE_IMAGE" >&2
+    failure=1
+  fi
+  if docker network inspect "$(network_name "$PROBE_PROJECT")" >/dev/null 2>&1; then
+    printf 'error: disposable probe network remains: %s\n' "$(network_name "$PROBE_PROJECT")" >&2
+    failure=1
+  fi
+  return "$failure"
+}
+
+cleanup_resources() {
+  local failure=0 probe_path="${ROOT}/${PROBE_FILE}"
+  if [[ -n "$container_id" ]] && docker inspect "$container_id" >/dev/null 2>&1; then
+    if ! docker rm -f "$container_id" >/dev/null; then
+      printf 'error: failed to remove validation container: %s\n' "$container_id" >&2
+      failure=1
+    fi
+  fi
+  container_id=''
+  if [[ -e "$probe_path" ]]; then
+    if ! rm -f -- "$probe_path" || [[ -e "$probe_path" ]]; then
+      printf 'error: failed to remove source ownership probe: %s\n' "$probe_path" >&2
+      failure=1
+    fi
+  fi
+  if ! cleanup_collision_containers; then
+    failure=1
+  fi
+  if [[ "$probe_started" == true ]]; then
+    if ! REMOTEOPS_RESET_TARGET=probe "$ROOT/scripts/reset" --confirm-destructive-reset; then
+      printf 'error: disposable probe reset failed\n' >&2
+      failure=1
+    fi
+    if ! probe_absent; then
+      printf 'error: disposable probe cleanup verification failed\n' >&2
+      failure=1
+    fi
+    [[ "$failure" -eq 0 ]] && probe_started=false
+  fi
+  return "$failure"
+}
+
+on_exit() {
+  local primary_status=$? cleanup_status=0
+  trap - EXIT
+  if [[ "$cleanup_complete" == true ]]; then
+    exit "$primary_status"
+  fi
+  cleanup_resources || cleanup_status=$?
+  if ((primary_status != 0)); then
+    if ((cleanup_status != 0)); then
+      printf 'error: validation failed and cleanup also failed\n' >&2
+    fi
+    exit "$primary_status"
+  fi
+  if ((cleanup_status != 0)); then
+    printf 'error: validation probes completed but cleanup failed\n' >&2
+    exit 1
+  fi
+  exit 0
+}
+
+[[ $# -eq 0 ]] || die 'validate accepts no arguments'
+"$ROOT/scripts/dev" config >/dev/null
+trap on_exit EXIT
+
+services="$(compose config --services)"
+[[ "$services" == 'toolchain' ]] || die "expected exactly one Compose service named toolchain, got: ${services}"
+compose config --quiet
+compose config --format json >/dev/null
+
+host_uid="$(id -u)"
+host_gid="$(id -g)"
+[[ "$host_uid" =~ ^[1-9][0-9]*$ && "$host_gid" =~ ^[1-9][0-9]*$ ]] || die 'host identity must be positive numeric IDs'
+canonical_root="$(cd -- "$ROOT" && pwd -P)"
+
+declare -A normal_cache_before=()
+for logical in "${VOLUMES[@]}"; do
+  verify_volume "$PROJECT" "$logical"
+  normal_cache_before["$logical"]="$(volume_identity "$PROJECT" "$logical")"
+done
+verify_network "$PROJECT"
+normal_network_before="$(network_identity "$PROJECT")"
+verify_image "$NORMAL_IMAGE"
+normal_image_before="$(image_identity "$NORMAL_IMAGE")"
+
+# Empty and repeated clean checks use the fixed disposable project only and do
+# not create resources because clean runs only Compose configuration inspection.
+REMOTEOPS_CLEAN_TARGET=probe "$ROOT/scripts/clean"
+REMOTEOPS_CLEAN_TARGET=probe "$ROOT/scripts/clean"
+probe_absent
+
+container_id="$(compose run --detach --no-deps toolchain bash -c "$(runtime_prelude); : > /workspace/${PROBE_FILE}; exec sleep 300")"
+[[ -n "$container_id" ]] || die 'Compose did not return a validation container ID'
+
+[[ "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$container_id")" == 'true' ]] || die 'ReadonlyRootfs is not true'
+[[ "$(docker inspect --format '{{.HostConfig.Privileged}}' "$container_id")" == 'false' ]] || die 'Privileged is not false'
+[[ "$(docker inspect --format '{{.HostConfig.PidsLimit}}' "$container_id")" == '128' ]] || die 'PidsLimit is not 128'
+[[ "$(docker inspect --format '{{join .HostConfig.CapDrop ","}}' "$container_id")" == 'ALL' ]] || die 'CapDrop is not exactly ALL'
+[[ "$(docker inspect --format '{{range .HostConfig.SecurityOpt}}{{println .}}{{end}}' "$container_id")" == 'no-new-privileges:true' ]] || die 'no-new-privileges is not active'
+[[ "$(docker inspect --format '{{.Config.User}}' "$container_id")" == "${host_uid}:${host_gid}" ]] || die 'container user does not match the invoking host identity'
+[[ "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$container_id")" != 'host' ]] || die 'host networking is prohibited'
+[[ "$(docker inspect --format '{{len .HostConfig.Devices}}' "$container_id")" == '0' ]] || die 'device mappings are prohibited'
+[[ "$(docker inspect --format '{{len .NetworkSettings.Ports}}' "$container_id")" == '0' ]] || die 'published ports are prohibited'
+verify_container_ownership "$container_id" "$PROJECT"
+
+declare -A expected_mounts=(
+  ["bind|${canonical_root}|/workspace|true"]=1
+  ["volume|${PROJECT}_pnpm_store|/pnpm-store|true"]=1
+)
+while IFS='|' read -r kind source name target writable; do
+  [[ -n "$kind" ]] || continue
+  case "$kind" in
+    bind)
+      [[ -z "$name" ]] || die "bind mount unexpectedly has a volume name: ${name}"
+      mount_key="bind|${source}|${target}|${writable}"
+      ;;
+    volume)
+      mount_key="volume|${name}|${target}|${writable}"
+      ;;
+    *) die "unexpected runtime mount type: ${kind}" ;;
+  esac
+  [[ -v "expected_mounts[$mount_key]" ]] || die "unexpected runtime mount: ${mount_key}"
+  unset "expected_mounts[$mount_key]"
+done < <(docker inspect --format '{{range .Mounts}}{{printf "%s|%s|%s|%s|%t\n" .Type .Source .Name .Destination .RW}}{{end}}' "$container_id")
+((${#expected_mounts[@]} == 0)) || die 'one or more required runtime mounts are missing'
+
+declare -A expected_tmpfs=(
+  ['/tmp|mode=1777']=1
+  ['/run/toolchain|mode=1777']=1
+)
+while IFS='|' read -r target options; do
+  [[ -n "$target" ]] || continue
+  tmpfs_key="${target}|${options}"
+  [[ -v "expected_tmpfs[$tmpfs_key]" ]] || die "unexpected tmpfs configuration: ${tmpfs_key}"
+  unset "expected_tmpfs[$tmpfs_key]"
+done < <(docker inspect --format '{{range $target, $options := .HostConfig.Tmpfs}}{{printf "%s|%s\n" $target $options}}{{end}}' "$container_id")
+((${#expected_tmpfs[@]} == 0)) || die 'one or more required tmpfs paths are missing'
+
+[[ "$(stat --format '%u:%g' "$ROOT/$PROBE_FILE")" == "${host_uid}:${host_gid}" ]] || die 'source ownership probe does not have host ownership'
+
+docker exec "$container_id" bash -c "$(runtime_prelude); \
+  test \"\$(id -u)\" = '${host_uid}'; test \"\$(id -g)\" = '${host_gid}'; test \"\$(id -u)\" != 0; \
+  grep -Eq '^CapEff:[[:space:]]*0000000000000000$' /proc/self/status; \
+  grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status; \
+  test \"\$(pnpm config get store-dir)\" = /pnpm-store; \
+  test \"\$(stat -c %u:%g \"\$HOME\")\" = '${host_uid}:${host_gid}'; \
+  for cache in /pnpm-store; do \
+    test \"\$(stat -c %u:%g \"\$cache\")\" = '${host_uid}:${host_gid}'; \
+    test -w \"\$cache\"; probe=\"\$cache/.remoteops-write-probe-\$\$\"; : >\"\$probe\"; rm -f -- \"\$probe\"; \
+  done; \
+  test -w /tmp; test -w \"\$HOME\"; node --version >/dev/null; pnpm --version >/dev/null; git --version >/dev/null; bash --version >/dev/null; \
+  node -e 'const p=JSON.parse(require(process.argv[1]).readFileSync(process.argv[2], process.argv[3])); if (p.name !== process.argv[4] || p.private !== true || p.packageManager !== process.argv[5] || Object.hasOwn(p, process.argv[6]) || Object.hasOwn(p, process.argv[7]) || Object.hasOwn(p, process.argv[8]) || Object.hasOwn(p, process.argv[9]) || Object.hasOwn(p, process.argv[10])) process.exit(1)' node:fs package.json utf8 remoteops-toolchain pnpm@11.10.0 scripts dependencies devDependencies optionalDependencies peerDependencies"
+
+docker stop "$container_id" >/dev/null
+"$ROOT/scripts/dev" clean
+"$ROOT/scripts/dev" clean
+if docker inspect "$container_id" >/dev/null 2>&1; then die 'normal clean did not remove the stopped validation container'; fi
+container_id=''
+rm -f -- "$ROOT/$PROBE_FILE"
+for logical in "${VOLUMES[@]}"; do
+  [[ "${normal_cache_before[$logical]}" == "$(volume_identity "$PROJECT" "$logical")" ]] || die "normal clean changed cache volume: ${logical}"
+done
+[[ "$normal_network_before" == "$(network_identity "$PROJECT")" ]] || die 'normal clean changed the normal network'
+
+"$ROOT/scripts/dev" reset >/dev/null 2>&1 && die 'reset unexpectedly succeeded without its exact confirmation flag'
+
+docker image inspect "$NORMAL_IMAGE" >/dev/null || die 'missing normal toolchain image; run ./scripts/dev build first'
+probe_started=true
+docker image tag "$NORMAL_IMAGE" "$PROBE_IMAGE"
+compose_probe run --rm --no-deps toolchain bash -c "$(runtime_prelude); node --version >/dev/null; pnpm --version >/dev/null; git --version >/dev/null; bash --version >/dev/null"
+for logical in "${VOLUMES[@]}"; do verify_volume "$PROBE_PROJECT" "$logical"; done
+verify_network "$PROBE_PROJECT"
+verify_image "$PROBE_IMAGE"
+declare -A probe_cache_before=()
+for logical in "${VOLUMES[@]}"; do probe_cache_before["$logical"]="$(volume_identity "$PROBE_PROJECT" "$logical")"; done
+probe_network_before="$(network_identity "$PROBE_PROJECT")"
+probe_image_before="$(image_identity "$PROBE_IMAGE")"
+
+# These stopped containers deliberately collide with the exact probe Compose
+# project/service selectors but override one inherited RemoteOps ownership label
+# each. Their returned IDs are the sole authority for explicit test cleanup.
+collision_container_ids+=("$(docker create \
+  --label "com.docker.compose.project=${PROBE_PROJECT}" \
+  --label 'com.docker.compose.service=toolchain' \
+  --label 'com.docker.compose.version=validation-collision' \
+  --label 'io.remoteops.owner=unowned' \
+  "$PROBE_IMAGE" sleep 60)")
+collision_container_ids+=("$(docker create \
+  --label "com.docker.compose.project=${PROBE_PROJECT}" \
+  --label 'com.docker.compose.service=toolchain' \
+  --label 'com.docker.compose.version=validation-collision' \
+  --label 'io.remoteops.component=unowned' \
+  "$PROBE_IMAGE" sleep 60)")
+collision_container_ids+=("$(docker create \
+  --label "com.docker.compose.project=${PROBE_PROJECT}" \
+  --label 'com.docker.compose.service=toolchain' \
+  --label "com.docker.compose.version=${MALICIOUS_COLLISION_VERSION}" \
+  --label 'io.remoteops.owner=unowned' \
+  --label 'io.remoteops.component=unowned' \
+  "$PROBE_IMAGE" sleep 60)")
+assert_collision_containers_exist
+verify_collision_container "${collision_container_ids[0]}" 'unowned' 'container-toolchain'
+verify_collision_container "${collision_container_ids[1]}" 'toolchain' 'unowned'
+verify_collision_container "${collision_container_ids[2]}" 'unowned' 'unowned'
+[[ "$(docker inspect --format '{{index .Config.Labels "com.docker.compose.version"}}' "${collision_container_ids[2]}")" == "$MALICIOUS_COLLISION_VERSION" ]] || die "collision container delimiter test value was not retained: ${collision_container_ids[2]}"
+
+if REMOTEOPS_CLEAN_TARGET=probe "$ROOT/scripts/clean"; then
+  die 'clean unexpectedly accepted an unowned collision container'
+fi
+assert_collision_containers_exist
+assert_probe_resources_unchanged
+
+if REMOTEOPS_RESET_TARGET=probe "$ROOT/scripts/reset" --confirm-destructive-reset; then
+  die 'reset unexpectedly accepted an unowned collision container'
+fi
+assert_collision_containers_exist
+assert_probe_resources_unchanged
+
+if ! cleanup_collision_containers; then
+  die 'collision validation container cleanup failed'
+fi
+
+# Explicit cleanup is the success gate. The EXIT trap handles only abnormal
+# exits and preserves a primary failure while still attempting this same scope.
+if ! cleanup_resources; then
+  die 'disposable validation cleanup failed'
+fi
+probe_started=false
+probe_absent
+
+# Repeated reset and empty cleanup are required idempotency checks for the
+# literal disposable project. Neither command may create Docker resources.
+REMOTEOPS_RESET_TARGET=probe "$ROOT/scripts/reset" --confirm-destructive-reset
+probe_absent
+REMOTEOPS_CLEAN_TARGET=probe "$ROOT/scripts/clean"
+
+for logical in "${VOLUMES[@]}"; do
+  [[ "${normal_cache_before[$logical]}" == "$(volume_identity "$PROJECT" "$logical")" ]] || die "normal cache changed by disposable reset: ${logical}"
+done
+[[ "$normal_network_before" == "$(network_identity "$PROJECT")" ]] || die 'normal network changed by disposable reset'
+[[ "$normal_image_before" == "$(image_identity "$NORMAL_IMAGE")" ]] || die 'normal image changed by disposable reset'
+
+root_owned="$(find "$ROOT" -xdev -path "$ROOT/.git" -prune -o -uid 0 -print -quit)"
+[[ -z "$root_owned" ]] || die "root-owned repository artifact found: ${root_owned}"
+
+cleanup_complete=true
+printf 'Validation passed: configuration, versions, identity, hardening, mounts, caches, clean idempotency, and disposable reset cleanup are verified.\n'

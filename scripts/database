@@ -1,0 +1,810 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# All host-side text processing must behave identically under any caller locale.
+export LC_ALL=C
+
+readonly SCRIPT_PATH="${BASH_SOURCE[0]}"
+[[ ! -L "$SCRIPT_PATH" ]] || { printf '%s\n' 'error: invoke scripts/database directly, not through a symlink' >&2; exit 1; }
+readonly SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)"
+readonly ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
+
+readonly COMPOSE_FILE="$ROOT/compose.database.yaml"
+readonly DATABASE_PROJECT="remoteops-database"
+readonly DATABASE_NETWORK="database"
+readonly DATABASE_NAME='remoteops'
+readonly MIGRATIONS_DIR="$ROOT/database/migrations"
+readonly MIGRATION_LOCK_ID='82003001'
+readonly ACCOUNT_UID="$(id -u)"
+readonly ACCOUNT_GID="$(id -g)"
+readonly ACCOUNT_RECORD="$(getent passwd "$ACCOUNT_UID")"
+readonly ACCOUNT_HOME="$(awk -F: '{print $6}' <<<"$ACCOUNT_RECORD")"
+# ADR-011: the PostgreSQL bootstrap password lives in the Docker volume that
+# ./scripts/infra creates; the admin clients mount it read-only.
+readonly BOOTSTRAP_VOLUME="remoteops-secret-postgres-bootstrap"
+readonly BOOTSTRAP_VOLUME_RESOURCE="postgres-bootstrap"
+readonly BOOTSTRAP_PASSWORD_TARGET="/run/secrets/postgres-bootstrap/password"
+# ADR-011: the migrator and runtime role passwords live in Docker volumes.
+readonly MIGRATOR_VOLUME="remoteops-secret-database-migrator"
+readonly MIGRATOR_VOLUME_RESOURCE="database-migrator"
+readonly RUNTIME_VOLUME="remoteops-secret-database-runtime"
+readonly RUNTIME_VOLUME_RESOURCE="database-runtime"
+readonly ROLE_PASSWORD_FILE="password"
+# 48 alphanumerics. The pipeline runs without pipefail: tr ends on SIGPIPE.
+readonly ROLE_PASSWORD_GENERATOR='(set +o pipefail; LC_ALL=C tr -dc A-Za-z0-9 </dev/urandom | head -c 48)'
+readonly SECRET_VOLUME_HELPER="$ROOT/scripts/lib/secret-volume.sh"
+# The pinned database client image, already present wherever PostgreSQL runs.
+readonly SECRET_VOLUME_IMAGE='postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818'
+readonly CHECK_COMPOSE_HELPER="$ROOT/scripts/lib/check-compose.sh"
+readonly TOOLCHAIN_IMAGE='remoteops-toolchain:local'
+readonly -a CHECK_COMPOSE_IMAGES=("$SECRET_VOLUME_IMAGE")
+
+[[ "$ACCOUNT_HOME" == /* && -d "$ACCOUNT_HOME" && ! -L "$ACCOUNT_HOME" ]] || { printf '%s\n' 'error: unable to derive a safe account home from the account database' >&2; exit 1; }
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+info() {
+  printf '%s\n' "$*"
+}
+
+[[ -f "$SECRET_VOLUME_HELPER" && ! -L "$SECRET_VOLUME_HELPER" ]] || die 'the secret volume helper is unavailable or unsafe'
+if ! source "$SECRET_VOLUME_HELPER" 2>/dev/null; then
+  die 'the secret volume helper is unavailable or unsafe'
+fi
+[[ -f "$CHECK_COMPOSE_HELPER" && ! -L "$CHECK_COMPOSE_HELPER" ]] || die 'the Compose check helper is unavailable or unsafe'
+if ! source "$CHECK_COMPOSE_HELPER" 2>/dev/null; then
+  die 'the Compose check helper is unavailable or unsafe'
+fi
+
+usage() {
+  printf '%s\n' 'usage: ./scripts/database {config|health|provision|migrate|verify|seed|test|validate}'
+}
+
+readonly DEVELOPMENT_SEED_FILE="$ROOT/database/development-seed.sql"
+readonly DEVELOPMENT_RUNBOOKS_FILE="$ROOT/database/development-runbooks.sql"
+
+require_repository_files() {
+  local path
+  for path in \
+    "$COMPOSE_FILE" \
+    "$ROOT/database/client-entrypoint.sh" \
+    "$ROOT/database/provision.sql" \
+    "$ROOT/database/reconcile-provision.sql" \
+    "$ROOT/database/prepare-disposable.sql" \
+    "$DEVELOPMENT_SEED_FILE" \
+    "$DEVELOPMENT_RUNBOOKS_FILE"; do
+    [[ -f "$path" && ! -L "$path" ]] || die 'a required database-foundation file is missing, non-regular, or a symlink'
+  done
+  [[ -d "$MIGRATIONS_DIR" && ! -L "$MIGRATIONS_DIR" ]] || die 'migration inventory path is missing, non-directory, or a symlink'
+}
+
+declare -a MIGRATION_IDS=()
+declare -a MIGRATION_CHECKSUMS=()
+declare -a MIGRATION_SNAPSHOTS_B64=()
+
+# Every migration file is read exactly once. The recorded checksum and the
+# executed bytes must both derive from that one snapshot.
+snapshot_file_b64() {
+  local path="$1"
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  base64 -w0 -- "$path"
+}
+
+snapshot_checksum() {
+  local content_b64="$1" checksum
+  checksum="$(printf '%s' "$content_b64" | base64 -d | sha256sum)" || return 1
+  checksum="${checksum%% *}"
+  [[ "$checksum" =~ ^[a-f0-9]{64}$ ]] || return 1
+  printf '%s\n' "$checksum"
+}
+
+collect_migrations() {
+  local entry filename version expected=1 links content_b64 checksum
+  local -a filenames=()
+  MIGRATION_IDS=()
+  MIGRATION_CHECKSUMS=()
+  MIGRATION_SNAPSHOTS_B64=()
+
+  while IFS= read -r -d '' entry; do
+    [[ "$(dirname -- "$entry")" == "$MIGRATIONS_DIR" ]] || die 'migration inventory contains a nested entry'
+    [[ ! -L "$entry" && -f "$entry" ]] || die 'migration inventory contains a non-regular file or symlink'
+    links="$(stat --format '%h' -- "$entry")" || die 'unable to inspect a migration inventory entry'
+    [[ "$links" == 1 ]] || die 'migration inventory contains an unexpectedly hard-linked file'
+  done < <(find "$MIGRATIONS_DIR" -mindepth 1 -print0)
+
+  mapfile -t filenames < <(find "$MIGRATIONS_DIR" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+  (( ${#filenames[@]} > 0 )) || die 'migration inventory is empty'
+  for filename in "${filenames[@]}"; do
+    [[ "$filename" =~ ^([0-9]{4})_([a-z][a-z0-9_-]*)\.sql$ ]] || die 'migration inventory contains an unsafe filename'
+    version="${BASH_REMATCH[1]}"
+    [[ "$version" == "$(printf '%04d' "$expected")" ]] || die 'migration inventory versions are not contiguous and ordered'
+    entry="$MIGRATIONS_DIR/$filename"
+    content_b64="$(snapshot_file_b64 "$entry")" || die 'unable to snapshot a migration file'
+    [[ -n "$content_b64" ]] || die 'migration inventory contains an empty migration file'
+    checksum="$(snapshot_checksum "$content_b64")" || die 'migration snapshot checksum is malformed'
+    MIGRATION_IDS+=("$version")
+    MIGRATION_CHECKSUMS+=("$checksum")
+    MIGRATION_SNAPSHOTS_B64+=("$content_b64")
+    ((expected += 1))
+  done
+}
+
+compose_static() {
+  env -i \
+    PATH="$PATH" \
+    HOME="$ACCOUNT_HOME" \
+    REMOTEOPS_DATABASE_CLIENT_UID="$(id -u)" \
+    REMOTEOPS_DATABASE_CLIENT_GID="$(id -g)" \
+    REMOTEOPS_DATABASE_NAME="$DATABASE_NAME" \
+    REMOTEOPS_DATABASE_NETWORK_NAME="$DATABASE_NETWORK" \
+    REMOTEOPS_DATABASE_USER='remoteops_local_admin' \
+    REMOTEOPS_DATABASE_SECRET_FILE="$BOOTSTRAP_PASSWORD_TARGET" \
+    docker compose --project-name "$DATABASE_PROJECT" --project-directory "$ROOT" --env-file /dev/null -f "$COMPOSE_FILE" "$@"
+}
+
+cmd_config() {
+  require_repository_files
+  collect_migrations
+  check_compose "$COMPOSE_FILE" compose_static
+  info 'Static database configuration and migration inventory are valid; no database state was changed.'
+}
+
+# The bootstrap password belongs to the caller's UID and GID, the user of the
+# admin clients, and is exactly 64 bytes at mode 0400. Checked once per run:
+# subshells inherit the result.
+BOOTSTRAP_SECRET_VERIFIED=false
+require_bootstrap_secret() {
+  [[ "$BOOTSTRAP_SECRET_VERIFIED" == true ]] && return 0
+  secret_volume_state "$BOOTSTRAP_VOLUME" "$BOOTSTRAP_VOLUME_RESOURCE" || die 'the PostgreSQL bootstrap credential is unavailable; run ./scripts/infra start'
+  secret_volume_file_is_expected "$BOOTSTRAP_VOLUME" password "$ACCOUNT_UID" "$ACCOUNT_GID" 400 64 64 || die 'the PostgreSQL bootstrap credential is unavailable or unsafe'
+  BOOTSTRAP_SECRET_VERIFIED=true
+}
+
+compose_client() {
+  local service="$1" database="$2" user="$3" secret_target="$4"
+  shift 4
+  env -i \
+    PATH="$PATH" \
+    HOME="$ACCOUNT_HOME" \
+    REMOTEOPS_DATABASE_CLIENT_UID="$ACCOUNT_UID" \
+    REMOTEOPS_DATABASE_CLIENT_GID="$ACCOUNT_GID" \
+    REMOTEOPS_DATABASE_NAME="$database" \
+    REMOTEOPS_DATABASE_NETWORK_NAME="$DATABASE_NETWORK" \
+    REMOTEOPS_DATABASE_USER="$user" \
+    REMOTEOPS_DATABASE_SECRET_FILE="$secret_target" \
+    docker compose --project-name "$DATABASE_PROJECT" --project-directory "$ROOT" --env-file /dev/null -f "$COMPOSE_FILE" run --rm --no-deps -T "$service" "$@"
+}
+
+admin_psql() {
+  local database="$1"
+  shift
+  require_bootstrap_secret
+  compose_client admin-client "$database" remoteops_local_admin "$BOOTSTRAP_PASSWORD_TARGET" psql -X -w -v ON_ERROR_STOP=1 "$@"
+}
+
+migrator_psql() {
+  local database="$1"
+  shift
+  compose_client migrator "$database" remoteops_migrator /run/secrets/database-migrator/password psql -X -w -v ON_ERROR_STOP=1 "$@"
+}
+
+runtime_psql() {
+  local database="$1"
+  shift
+  compose_client runtime-smoke "$database" remoteops_runtime /run/secrets/database-runtime/password psql -X -w -v ON_ERROR_STOP=1 "$@"
+}
+
+admin_scalar() {
+  local database="$1" query="$2"
+  admin_psql "$database" -Atq -c "$query"
+}
+
+database_role_state() {
+  admin_scalar "$DATABASE_NAME" "SELECT (EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'remoteops_migrator'))::text || '|' || (EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'remoteops_runtime'))::text || '|' || (EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'remoteops'))::text"
+}
+
+# 0: the role password is in its volume, owned by the caller with mode 0400 and
+# exactly 48 bytes; 1: it is absent; 2: the volume or the file is unusable.
+role_password_state() {
+  local volume="$1" resource="$2" state=0 metadata
+
+  secret_volume_state "$volume" "$resource" || state=$?
+  (( state == 0 )) || return "$state"
+  metadata="$(secret_volume_file_metadata "$volume" "$ROLE_PASSWORD_FILE")" || return 2
+  [[ "$metadata" != absent ]] || return 1
+  [[ "$metadata" == "${ACCOUNT_UID}|${ACCOUNT_GID}|400|1|48|regular file" ]] || return 2
+}
+
+role_secret_state() {
+  local migrator=0 runtime=0
+
+  role_password_state "$MIGRATOR_VOLUME" "$MIGRATOR_VOLUME_RESOURCE" || migrator=$?
+  role_password_state "$RUNTIME_VOLUME" "$RUNTIME_VOLUME_RESOURCE" || runtime=$?
+  (( migrator != 2 && runtime != 2 )) || die 'a role password volume is unusable or unsafe; inspect it before retrying'
+  case "$migrator:$runtime" in
+    1:1) printf '%s\n' absent ;;
+    0:0) printf '%s\n' complete ;;
+    *) printf '%s\n' mixed ;;
+  esac
+}
+
+# Creates the empty labelled volumes, so that every client can mount them.
+ensure_role_password_volumes() {
+  secret_volume_ensure "$MIGRATOR_VOLUME" "$MIGRATOR_VOLUME_RESOURCE" || die 'the migrator password volume is unusable; inspect it before retrying'
+  secret_volume_ensure "$RUNTIME_VOLUME" "$RUNTIME_VOLUME_RESOURCE" || die 'the runtime password volume is unusable; inspect it before retrying'
+}
+
+generate_role_password() {
+  local volume="$1" name="$2" result
+
+  result="$(secret_volume_publish "$volume" "$ROLE_PASSWORD_FILE" generate "$ACCOUNT_UID" "$ACCOUNT_GID" 400 48 48 "$ROLE_PASSWORD_GENERATOR" </dev/null)" || die "unable to generate the ${name} password safely"
+  [[ "$result" == generated ]] || die "the ${name} password volume was not empty; recovery requires human direction"
+}
+
+require_complete_foundation_state() {
+  require_bootstrap_secret
+  local roles secrets
+  roles="$(database_role_state)"
+  secrets="$(role_secret_state)"
+  [[ "$roles" == 'true|true|true' && "$secrets" == complete ]] || die 'database foundation is incomplete; provisioning must establish a clean complete state'
+}
+
+cmd_health() {
+  "$ROOT/scripts/infra" health
+}
+
+cmd_provision() {
+  require_repository_files
+  require_bootstrap_secret
+  local roles secrets
+  ensure_role_password_volumes
+  roles="$(database_role_state)"
+  case "$roles" in
+    'true|true|true')
+      # Existing roles keep their passwords; they are never replaced.
+      secrets="$(role_secret_state)"
+      [[ "$secrets" == complete ]] || die 'the role passwords are incomplete; recovery requires human direction'
+      compose_client provisioner "$DATABASE_NAME" remoteops_local_admin "$BOOTSTRAP_PASSWORD_TARGET" psql -X -w -v ON_ERROR_STOP=1 -f /workspace/database/reconcile-provision.sql
+      ;;
+    'false|false|false')
+      # ADR-011: both role passwords outlive ./scripts/infra reset
+      # in their volumes, and the new roles reuse them. Otherwise both are
+      # generated; a single surviving password is refused.
+      secrets="$(role_secret_state)"
+      case "$secrets" in
+        absent)
+          generate_role_password "$MIGRATOR_VOLUME" migrator
+          generate_role_password "$RUNTIME_VOLUME" runtime
+          ;;
+        complete) info 'Reusing the role passwords from their Docker volumes for the new roles.' ;;
+        *) die 'provisioning refuses a single role password without its roles; recovery requires human direction' ;;
+      esac
+      compose_client provisioner "$DATABASE_NAME" remoteops_local_admin "$BOOTSTRAP_PASSWORD_TARGET" psql -X -w -v ON_ERROR_STOP=1 -f /workspace/database/provision.sql
+      ;;
+    *) die 'provisioning refuses a mixed role, schema, or credential state; recovery requires human direction' ;;
+  esac
+  # The passwords in the volumes must open the roles they belong to.
+  migrator_psql "$DATABASE_NAME" -Atqc 'SELECT 1' >/dev/null || die 'the migrator password does not open its role'
+  runtime_psql "$DATABASE_NAME" -Atqc 'SELECT 1' >/dev/null || die 'the runtime password does not open its role'
+  info 'Database roles and least-privilege foundation are provisioned.'
+}
+
+emit_ledger_assertion() {
+  local require_complete="$1" index expected_count="${#MIGRATION_IDS[@]}"
+  printf '%s\n' 'DO $remoteops_ledger$'
+  printf '%s\n' 'DECLARE'
+  printf '%s\n' '  actual_count integer;'
+  printf '%s\n' '  ledger_is_exact_prefix boolean;'
+  printf '%s\n' 'BEGIN'
+  printf '%s\n' "  IF to_regclass('remoteops.schema_migrations') IS NULL THEN"
+  if [[ "$require_complete" == true ]]; then
+    printf '%s\n' "    RAISE EXCEPTION 'migration ledger is absent after migration execution';"
+  fi
+  printf '%s\n' '    RETURN;'
+  printf '%s\n' '  END IF;'
+  printf '%s\n' '  SELECT count(*) INTO actual_count FROM remoteops.schema_migrations;'
+  printf '%s' '  WITH expected(migration_id, checksum_sha256, ordinal) AS (VALUES '
+  for index in "${!MIGRATION_IDS[@]}"; do
+    (( index > 0 )) && printf '%s' ', '
+    printf "('%s', '%s', %d)" "${MIGRATION_IDS[$index]}" "${MIGRATION_CHECKSUMS[$index]}" "$((index + 1))"
+  done
+  printf '%s\n' ')'
+  printf '%s\n' '  , actual AS ('
+  printf '%s\n' '    SELECT migration_id, checksum_sha256 FROM remoteops.schema_migrations'
+  printf '%s\n' '  )'
+  printf '%s\n' '  SELECT'
+  printf '%s\n' "    actual_count <= ${expected_count}"
+  printf '%s\n' '    AND NOT EXISTS ('
+  printf '%s\n' '      SELECT 1 FROM actual applied'
+  printf '%s\n' '      LEFT JOIN expected expected_row ON expected_row.migration_id = applied.migration_id'
+  printf '%s\n' '      WHERE expected_row.migration_id IS NULL'
+  printf '%s\n' '         OR applied.checksum_sha256 <> expected_row.checksum_sha256'
+  printf '%s\n' '    )'
+  printf '%s\n' '    AND NOT EXISTS ('
+  printf '%s\n' '      SELECT 1 FROM expected expected_row'
+  printf '%s\n' '      LEFT JOIN actual applied ON applied.migration_id = expected_row.migration_id'
+  printf '%s\n' '      WHERE expected_row.ordinal <= actual_count'
+  printf '%s\n' '        AND applied.migration_id IS NULL'
+  printf '%s\n' '    )'
+  printf '%s\n' '  INTO ledger_is_exact_prefix;'
+  printf '%s\n' "  IF NOT ledger_is_exact_prefix THEN RAISE EXCEPTION 'migration ledger does not match the checked-in ordered inventory'; END IF;"
+  if [[ "$require_complete" == true ]]; then
+    printf '%s\n' "  IF actual_count <> ${expected_count} THEN RAISE EXCEPTION 'migration ledger is missing an applied migration'; END IF;"
+  fi
+  printf '%s\n' 'END'
+  printf '%s\n' '$remoteops_ledger$;'
+}
+
+# Migration bytes are delivered to the server as an inert base64 SQL literal
+# and executed by PostgreSQL itself inside the wrapper transaction. psql never
+# lexes migration content, and the atomic SPI execution context makes every
+# transaction-control statement, COPY FROM STDIN, and psql meta-command byte a
+# hard server error that rolls back the complete wrapper transaction.
+emit_migration_execution() {
+  local content_b64="$1"
+  printf 'DO $remoteops_migration_exec$\n'
+  printf 'BEGIN\n'
+  printf "  EXECUTE convert_from(decode('%s', 'base64'), 'UTF8');\n" "$content_b64"
+  printf 'END\n'
+  printf '$remoteops_migration_exec$;\n'
+}
+
+emit_wrapper_settings() {
+  printf '%s\n' 'SET LOCAL standard_conforming_strings = on;'
+}
+
+emit_wrapper_transaction_capture() {
+  printf '%s\n' 'SELECT pg_current_xact_id()::text AS remoteops_wrapper_xid \gset'
+}
+
+# Defense in depth for the wrapper itself: if the surrounding explicit
+# transaction were ever lost, ledger insertion and the final commit must fail
+# rather than record migrations outside the captured transaction.
+emit_wrapper_transaction_assertion() {
+  printf "SELECT (pg_current_xact_id()::text = :'remoteops_wrapper_xid') AS remoteops_wrapper_transaction_intact \\gset\n"
+  printf '%s\n' '\if :remoteops_wrapper_transaction_intact'
+  printf '%s\n' '\else'
+  printf '%s\n' "DO \$remoteops_wrapper_guard\$ BEGIN RAISE EXCEPTION 'migration execution escaped the wrapper transaction'; END \$remoteops_wrapper_guard\$;"
+  printf '%s\n' '\endif'
+}
+
+migration_program() {
+  local index migration_id checksum
+  printf '%s\n' '\set ON_ERROR_STOP on'
+  printf '%s\n' 'BEGIN;'
+  printf 'SELECT pg_advisory_xact_lock(%s);\n' "$MIGRATION_LOCK_ID"
+  emit_wrapper_settings
+  emit_wrapper_transaction_capture
+  emit_ledger_assertion false
+  for index in "${!MIGRATION_IDS[@]}"; do
+    migration_id="${MIGRATION_IDS[$index]}"
+    checksum="${MIGRATION_CHECKSUMS[$index]}"
+    printf "SELECT (to_regclass('remoteops.schema_migrations') IS NOT NULL) AS migration_ledger_exists \\gset\n"
+    printf '%s\n' '\if :migration_ledger_exists'
+    printf "SELECT EXISTS (SELECT 1 FROM remoteops.schema_migrations WHERE migration_id = '%s') AS migration_is_applied \\gset\n" "$migration_id"
+    printf '%s\n' '\else'
+    printf '%s\n' '\set migration_is_applied false'
+    printf '%s\n' '\endif'
+    printf '%s\n' '\if :migration_is_applied'
+    printf '%s\n' '\else'
+    emit_migration_execution "${MIGRATION_SNAPSHOTS_B64[$index]}"
+    emit_wrapper_transaction_assertion
+    printf "INSERT INTO remoteops.schema_migrations (migration_id, checksum_sha256) VALUES ('%s', '%s');\n" "$migration_id" "$checksum"
+    printf '%s\n' '\endif'
+  done
+  emit_ledger_assertion true
+  emit_wrapper_transaction_assertion
+  printf '%s\n' 'COMMIT;'
+}
+
+ledger_row_count() {
+  local database="$1" ledger_exists
+  ledger_exists="$(admin_scalar "$database" "SELECT (to_regclass('remoteops.schema_migrations') IS NOT NULL)::text")"
+  case "$ledger_exists" in
+    true) admin_scalar "$database" 'SELECT count(*) FROM remoteops.schema_migrations' ;;
+    false) printf '%s\n' 0 ;;
+    *) die 'migration ledger existence result is malformed' ;;
+  esac
+}
+
+MIGRATIONS_APPLIED=0
+run_migrations() {
+  local database="$1" before after
+  before="$(ledger_row_count "$database")"
+  [[ "$before" =~ ^[0-9]+$ ]] || die 'migration ledger row count is malformed'
+  migration_program | migrator_psql "$database"
+  after="$(ledger_row_count "$database")"
+  [[ "$after" =~ ^[0-9]+$ && "$after" -ge "$before" ]] || die 'migration ledger row count changed unexpectedly'
+  MIGRATIONS_APPLIED="$((after - before))"
+}
+
+prefix_regression_program() (
+  local applied_rows="$1"
+  MIGRATION_IDS=(0001 0002 0003)
+  MIGRATION_CHECKSUMS=(
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  )
+  printf '%s\n' '\set ON_ERROR_STOP on'
+  printf '%s\n' 'BEGIN;'
+  printf '%s\n' 'DELETE FROM remoteops.schema_migrations;'
+  [[ -z "$applied_rows" ]] || printf '%s\n' "$applied_rows"
+  emit_ledger_assertion false
+  printf '%s\n' 'ROLLBACK;'
+)
+
+run_prefix_regression_case() {
+  local label="$1" expected_result="$2" applied_rows="$3" actual_result
+  if prefix_regression_program "$applied_rows" | admin_psql "$DISPOSABLE_DATABASE" >/dev/null 2>&1; then
+    actual_result=accepted
+  else
+    actual_result=rejected
+  fi
+  [[ "$actual_result" == "$expected_result" ]] || die "ledger prefix regression failed: ${label}"
+  info "Ledger prefix regression passed: ${label}."
+}
+
+run_ledger_prefix_regressions() {
+  local row_0001="INSERT INTO remoteops.schema_migrations (migration_id, checksum_sha256) VALUES ('0001', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');"
+  local row_0002="INSERT INTO remoteops.schema_migrations (migration_id, checksum_sha256) VALUES ('0002', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');"
+  local row_0003="INSERT INTO remoteops.schema_migrations (migration_id, checksum_sha256) VALUES ('0003', 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc');"
+  local row_0004="INSERT INTO remoteops.schema_migrations (migration_id, checksum_sha256) VALUES ('0004', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd');"
+  local changed_0001="INSERT INTO remoteops.schema_migrations (migration_id, checksum_sha256) VALUES ('0001', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee');"
+
+  run_prefix_regression_case empty-prefix accepted ''
+  run_prefix_regression_case partial-prefix accepted "$row_0001"
+  run_prefix_regression_case complete-prefix accepted "$row_0001"$'\n'"$row_0002"$'\n'"$row_0003"
+  run_prefix_regression_case changed-checksum rejected "$changed_0001"
+  run_prefix_regression_case skipped-migration rejected "$row_0001"$'\n'"$row_0003"
+  run_prefix_regression_case extra-migration rejected "$row_0001"$'\n'"$row_0002"$'\n'"$row_0003"$'\n'"$row_0004"
+}
+
+readonly MIGRATION_CONTRACT_FIXTURE_ROOT="$ROOT/database/test-fixtures/migration-contract"
+
+accepted_fixture_execution_program() {
+  local content_b64
+  printf '%s\n' '\set ON_ERROR_STOP on'
+  printf '%s\n' 'BEGIN;'
+  emit_wrapper_settings
+  emit_wrapper_transaction_capture
+  for content_b64 in "$@"; do
+    emit_migration_execution "$content_b64"
+    emit_wrapper_transaction_assertion
+  done
+  printf '%s\n' 'ROLLBACK;'
+}
+
+run_accepted_migration_fixture_executions() {
+  local fixture_root="$MIGRATION_CONTRACT_FIXTURE_ROOT/accepted" path content_b64
+  local -a snapshots=()
+  for path in \
+    "$fixture_root/line-comment.sql" \
+    "$fixture_root/block-comment.sql" \
+    "$fixture_root/quoted-string.sql" \
+    "$fixture_root/unicode-string.sql" \
+    "$fixture_root/quoted-identifier.sql" \
+    "$fixture_root/plpgsql-body.sql" \
+    "$fixture_root/dollar-quoted-body.sql" \
+    "$fixture_root/nested-block-comment.sql" \
+    "$fixture_root/begin-atomic.sql"; do
+    content_b64="$(snapshot_file_b64 "$path")" || die 'an accepted migration fixture is unavailable'
+    [[ -n "$content_b64" ]] || die 'an accepted migration fixture is empty'
+    snapshots+=("$content_b64")
+  done
+  accepted_fixture_execution_program "${snapshots[@]}" | migrator_psql "$DISPOSABLE_DATABASE" >/dev/null
+  info 'Accepted migration contract fixtures executed successfully in the disposable database.'
+}
+
+run_rejected_migration_fixture() (
+  local label="$1" fixture_path="$2" probe_relation="$3" fixture_b64 fixture_checksum before after result fixture_migration_id
+  fixture_b64="$(snapshot_file_b64 "$fixture_path")" || {
+    printf '%s\n' "error: rejected migration fixture is unavailable: ${label}" >&2
+    exit 1
+  }
+  [[ -n "$fixture_b64" ]] || {
+    printf '%s\n' "error: rejected migration fixture is empty: ${label}" >&2
+    exit 1
+  }
+  fixture_checksum="$(snapshot_checksum "$fixture_b64")" || {
+    printf '%s\n' "error: rejected migration fixture checksum failed: ${label}" >&2
+    exit 1
+  }
+  before="$(ledger_row_count "$DISPOSABLE_DATABASE")"
+  [[ "$before" =~ ^[0-9]+$ ]] || exit 1
+  printf -v fixture_migration_id '%04d' "$(( ${#MIGRATION_IDS[@]} + 1 ))"
+  [[ "$fixture_migration_id" =~ ^[0-9]{4}$ ]] || {
+    printf '%s\n' 'error: rejected migration fixture identity is out of range' >&2
+    exit 1
+  }
+  MIGRATION_IDS=("${MIGRATION_IDS[@]}" "$fixture_migration_id")
+  MIGRATION_CHECKSUMS=("${MIGRATION_CHECKSUMS[@]}" "$fixture_checksum")
+  MIGRATION_SNAPSHOTS_B64=("${MIGRATION_SNAPSHOTS_B64[@]}" "$fixture_b64")
+  if migration_program | migrator_psql "$DISPOSABLE_DATABASE" >/dev/null 2>&1; then
+    printf '%s\n' "error: rejected migration fixture unexpectedly succeeded: ${label}" >&2
+    exit 1
+  fi
+  after="$(ledger_row_count "$DISPOSABLE_DATABASE")"
+  result="$(admin_scalar "$DISPOSABLE_DATABASE" "SELECT ('${before}' = '${after}')::text || '|' || (NOT EXISTS (SELECT 1 FROM remoteops.schema_migrations WHERE migration_id = '${fixture_migration_id}'))::text || '|' || (to_regclass('remoteops.${probe_relation}') IS NULL)::text")"
+  [[ "$result" == 'true|true|true' ]] || {
+    printf '%s\n' "error: rejected migration fixture left durable state: ${label}" >&2
+    exit 1
+  }
+  printf '%s\n' "Rejected migration fixture regression passed: ${label}."
+)
+
+run_rejected_migration_fixture_regressions() {
+  local fixture_root="$MIGRATION_CONTRACT_FIXTURE_ROOT/rejected"
+  run_rejected_migration_fixture begin "$fixture_root/begin.sql" contract_begin_probe
+  run_rejected_migration_fixture commit "$fixture_root/commit.sql" contract_commit_probe
+  run_rejected_migration_fixture lowercase-commit "$fixture_root/lowercase-commit.sql" contract_lowercase_commit_probe
+  run_rejected_migration_fixture end "$fixture_root/end.sql" contract_end_probe
+  run_rejected_migration_fixture abort "$fixture_root/abort.sql" contract_abort_probe
+  run_rejected_migration_fixture rollback-to-savepoint "$fixture_root/rollback-to-savepoint.sql" contract_rollback_to_savepoint_probe
+  run_rejected_migration_fixture savepoint "$fixture_root/savepoint.sql" contract_savepoint_probe
+  run_rejected_migration_fixture release-savepoint "$fixture_root/release-savepoint.sql" contract_release_savepoint_probe
+  run_rejected_migration_fixture prepare-transaction "$fixture_root/prepare-transaction.sql" contract_prepare_transaction_probe
+  run_rejected_migration_fixture start-transaction "$fixture_root/start-transaction.sql" contract_start_transaction_probe
+  run_rejected_migration_fixture set-transaction "$fixture_root/set-transaction.sql" contract_set_transaction_probe
+  run_rejected_migration_fixture copy-from-stdin "$fixture_root/copy-from-stdin.sql" contract_copy_probe
+  run_rejected_migration_fixture cr-hidden-commit "$fixture_root/cr-hidden-commit.sql" contract_cr_probe
+  run_rejected_migration_fixture unicode-identifier-commit "$fixture_root/unicode-identifier-commit.sql" contract_unicode_probe
+  run_rejected_migration_fixture inline-gexec-literal "$fixture_root/inline-gexec-literal.sql" parser_meta_gexec_literal_probe
+  run_rejected_migration_fixture inline-gexec-generated "$fixture_root/inline-gexec-generated.sql" parser_meta_gexec_generated_probe
+  run_rejected_migration_fixture inline-shell "$fixture_root/inline-shell.sql" parser_meta_shell_probe
+  run_rejected_migration_fixture runtime-error "$fixture_root/runtime-error.sql" contract_runtime_error_probe
+}
+
+run_migration_execution_regressions() {
+  run_accepted_migration_fixture_executions
+  run_rejected_migration_fixture_regressions
+}
+
+# An upgrade from the previous migration: if a later one fails, the last one is
+# undone too, and the next run applies only that one.
+run_upgrade_regression() {
+  local last="$(( ${#MIGRATION_IDS[@]} - 1 ))"
+  (
+    MIGRATION_IDS=("${MIGRATION_IDS[@]:0:last}")
+    MIGRATION_CHECKSUMS=("${MIGRATION_CHECKSUMS[@]:0:last}")
+    MIGRATION_SNAPSHOTS_B64=("${MIGRATION_SNAPSHOTS_B64[@]:0:last}")
+    run_migrations "$DISPOSABLE_DATABASE"
+  )
+  run_rejected_migration_fixture runtime-error-during-upgrade "$MIGRATION_CONTRACT_FIXTURE_ROOT/rejected/runtime-error.sql" contract_runtime_error_probe
+  run_migrations "$DISPOSABLE_DATABASE"
+  (( MIGRATIONS_APPLIED == 1 )) || die 'the upgrade did not apply exactly the last migration'
+  info "Upgrade regression passed: ${MIGRATION_IDS[last]}."
+}
+
+cmd_migrate() {
+  require_repository_files
+  collect_migrations
+  require_complete_foundation_state
+  run_migrations "$DATABASE_NAME"
+  if (( MIGRATIONS_APPLIED == 0 )); then
+    info 'Migration inventory matches the ledger; no migrations were applied.'
+  else
+    info "Applied ${MIGRATIONS_APPLIED} forward migration(s)."
+  fi
+}
+
+verification_program() {
+  local database="$1"
+  printf '%s\n' '\set ON_ERROR_STOP on'
+  printf '%s\n' 'DO $remoteops_verify$'
+  printf '%s\n' 'BEGIN'
+  printf '%s\n' "  IF current_database() <> '${database}' THEN RAISE EXCEPTION 'verification connected to an unexpected database'; END IF;"
+  printf '%s\n' "  IF (SELECT count(*) FROM pg_roles WHERE rolname IN ('remoteops_migrator', 'remoteops_runtime')) <> 2 THEN RAISE EXCEPTION 'the migrator and runtime roles are missing'; END IF;"
+  printf '%s\n' "  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname IN ('remoteops_migrator', 'remoteops_runtime') AND (NOT rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolinherit OR rolreplication OR rolbypassrls)) THEN RAISE EXCEPTION 'the migrator and runtime role attributes violate least privilege'; END IF;"
+  printf '%s\n' "  IF EXISTS (SELECT 1 FROM pg_auth_members membership JOIN pg_roles member_role ON member_role.oid = membership.member WHERE member_role.rolname IN ('remoteops_migrator', 'remoteops_runtime')) THEN RAISE EXCEPTION 'the migrator and runtime roles have unexpected memberships'; END IF;"
+  printf '%s\n' "  IF NOT EXISTS (SELECT 1 FROM pg_namespace namespace JOIN pg_roles owner_role ON owner_role.oid = namespace.nspowner WHERE namespace.nspname = 'remoteops' AND owner_role.rolname = 'remoteops_migrator') THEN RAISE EXCEPTION 'remoteops schema ownership is unexpected'; END IF;"
+  printf '%s\n' "  IF EXISTS (SELECT 1 FROM pg_database database_entry CROSS JOIN LATERAL aclexplode(coalesce(database_entry.datacl, acldefault('d', database_entry.datdba))) privilege WHERE database_entry.datname IN ('postgres', 'template0', 'template1', current_database()) AND privilege.grantee = 0) THEN RAISE EXCEPTION 'PUBLIC retains prohibited database privileges'; END IF;"
+  printf '%s\n' "  IF EXISTS (SELECT 1 FROM pg_namespace namespace CROSS JOIN LATERAL aclexplode(coalesce(namespace.nspacl, acldefault('n', namespace.nspowner))) privilege WHERE namespace.nspname IN ('public', 'remoteops') AND privilege.grantee = 0) THEN RAISE EXCEPTION 'PUBLIC retains prohibited schema privileges'; END IF;"
+  printf '%s\n' "  IF NOT has_database_privilege('remoteops_migrator', current_database(), 'CONNECT') OR has_database_privilege('remoteops_migrator', current_database(), 'TEMPORARY') OR NOT has_database_privilege('remoteops_runtime', current_database(), 'CONNECT') OR has_database_privilege('remoteops_runtime', current_database(), 'TEMPORARY') OR has_database_privilege('remoteops_runtime', current_database(), 'CREATE') THEN RAISE EXCEPTION 'database grants violate the role boundary'; END IF;"
+  printf '%s\n' "  IF NOT has_schema_privilege('remoteops_migrator', 'remoteops', 'USAGE, CREATE') OR NOT has_schema_privilege('remoteops_runtime', 'remoteops', 'USAGE') OR has_schema_privilege('remoteops_runtime', 'remoteops', 'CREATE') THEN RAISE EXCEPTION 'schema grants violate the role boundary'; END IF;"
+  printf '%s\n' "  IF NOT EXISTS (SELECT 1 FROM pg_default_acl default_acl JOIN pg_roles owner_role ON owner_role.oid = default_acl.defaclrole WHERE owner_role.rolname = 'remoteops_migrator' AND default_acl.defaclnamespace = 0 AND default_acl.defaclobjtype = 'f' AND NOT EXISTS (SELECT 1 FROM aclexplode(default_acl.defaclacl) privilege WHERE privilege.grantee = 0 AND privilege.privilege_type = 'EXECUTE')) THEN RAISE EXCEPTION 'migrator default function privilege policy is absent'; END IF;"
+  printf '%s\n' 'END'
+  printf '%s\n' '$remoteops_verify$;'
+  emit_ledger_assertion true
+  printf '%s\n' 'DO $remoteops_ledger_privileges$'
+  printf '%s\n' 'BEGIN'
+  printf '%s\n' "  IF has_table_privilege('remoteops_runtime', 'remoteops.schema_migrations', 'SELECT') OR has_table_privilege('remoteops_runtime', 'remoteops.schema_migrations', 'INSERT') OR has_table_privilege('remoteops_runtime', 'remoteops.schema_migrations', 'UPDATE') OR has_table_privilege('remoteops_runtime', 'remoteops.schema_migrations', 'DELETE') OR has_table_privilege('remoteops_runtime', 'remoteops.schema_migrations', 'TRUNCATE') THEN RAISE EXCEPTION 'runtime role can modify or read the migration ledger'; END IF;"
+  printf '%s\n' 'END'
+  printf '%s\n' '$remoteops_ledger_privileges$;'
+  printf '%s\n' 'DO $remoteops_operator_provisioning_privileges$'
+  printf '%s\n' 'BEGIN'
+  printf '%s\n' "  IF has_table_privilege('remoteops_runtime', 'remoteops.organizations', 'INSERT') OR has_table_privilege('remoteops_runtime', 'remoteops.users', 'INSERT') OR has_table_privilege('remoteops_runtime', 'remoteops.organization_memberships', 'INSERT') OR has_table_privilege('remoteops_runtime', 'remoteops.operator_identities', 'INSERT') THEN RAISE EXCEPTION 'runtime role retains prohibited operator provisioning insert privileges'; END IF;"
+  printf '%s\n' 'END'
+  printf '%s\n' '$remoteops_operator_provisioning_privileges$;'
+}
+
+verify_database() {
+  local database="$1"
+  verification_program "$database" | admin_psql "$database"
+}
+
+cmd_verify() {
+  require_repository_files
+  collect_migrations
+  require_complete_foundation_state
+  verify_database "$DATABASE_NAME"
+  info 'Database roles, grants, migration ledger, and runtime restrictions are verified.'
+}
+
+DISPOSABLE_DATABASE=''
+DISPOSABLE_DATABASE_OID=''
+DISPOSABLE_CREATED=false
+
+cleanup_disposable_database() {
+  local current_oid
+  [[ "$DISPOSABLE_CREATED" == true ]] || return 0
+  [[ "$DISPOSABLE_DATABASE" =~ ^remoteops_task003_[0-9]+_[0-9]+_[0-9]+$ && "$DISPOSABLE_DATABASE_OID" =~ ^[0-9]+$ ]] || {
+    printf '%s\n' 'error: disposable database cleanup refused because its identity is incomplete' >&2
+    return 1
+  }
+  if ! current_oid="$(admin_scalar postgres "SELECT oid FROM pg_database WHERE datname = '${DISPOSABLE_DATABASE}'")"; then
+    printf '%s\n' 'error: disposable database cleanup could not recheck the database identity' >&2
+    return 1
+  fi
+  if [[ "$current_oid" != "$DISPOSABLE_DATABASE_OID" ]]; then
+    printf '%s\n' 'error: disposable database cleanup refused because the database identity changed' >&2
+    return 1
+  fi
+  if ! admin_psql postgres -q -c "DROP DATABASE ${DISPOSABLE_DATABASE}"; then
+    printf '%s\n' 'error: exact disposable database cleanup failed' >&2
+    return 1
+  fi
+  if ! current_oid="$(admin_scalar postgres "SELECT oid FROM pg_database WHERE datname = '${DISPOSABLE_DATABASE}'")"; then
+    printf '%s\n' 'error: disposable database cleanup could not verify absence' >&2
+    return 1
+  fi
+  [[ -z "$current_oid" ]] || {
+    printf '%s\n' 'error: disposable database remains after exact cleanup' >&2
+    return 1
+  }
+  DISPOSABLE_CREATED=false
+  info 'Exact disposable database cleanup succeeded.'
+}
+
+on_disposable_exit() {
+  local status="$1" cleanup_status=0
+  trap - EXIT HUP INT TERM
+  if ! cleanup_disposable_database; then
+    cleanup_status=1
+  fi
+  if (( status == 0 && cleanup_status != 0 )); then
+    exit 1
+  fi
+  exit "$status"
+}
+
+on_disposable_signal() {
+  exit "$1"
+}
+
+create_disposable_database() {
+  local existing
+  DISPOSABLE_DATABASE="remoteops_task003_$(date +%s%N)_${BASHPID}_${RANDOM}"
+  [[ "${#DISPOSABLE_DATABASE}" -le 63 ]] || die 'generated disposable database name is too long'
+  existing="$(admin_scalar postgres "SELECT count(*) FROM pg_database WHERE datname = '${DISPOSABLE_DATABASE}'")"
+  [[ "$existing" == 0 ]] || die 'generated disposable database name already exists'
+  admin_psql postgres -q -c "CREATE DATABASE ${DISPOSABLE_DATABASE}"
+  DISPOSABLE_CREATED=true
+  trap 'on_disposable_exit $?' EXIT
+  trap 'on_disposable_signal 129' HUP
+  trap 'on_disposable_signal 130' INT
+  trap 'on_disposable_signal 143' TERM
+  DISPOSABLE_DATABASE_OID="$(admin_scalar postgres "SELECT oid FROM pg_database WHERE datname = '${DISPOSABLE_DATABASE}'")"
+  [[ "$DISPOSABLE_DATABASE_OID" =~ ^[0-9]+$ ]] || die 'unable to capture the exact disposable database identity'
+}
+
+assert_disposable_privilege_boundaries() {
+  migrator_psql "$DISPOSABLE_DATABASE" -q -c "
+    INSERT INTO remoteops.organizations (id, display_name)
+    VALUES ('11111111-1111-4111-8111-111111111111', 'Disposable pre-provisioned organization');
+    INSERT INTO remoteops.users (id, display_name)
+    VALUES ('22222222-2222-4222-8222-222222222222', 'Disposable pre-provisioned user');
+  "
+  migrator_psql "$DISPOSABLE_DATABASE" -q -c 'CREATE FUNCTION remoteops.disposable_runtime_denial_probe() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$'
+  if runtime_psql "$DISPOSABLE_DATABASE" -q -c 'CREATE TABLE remoteops.runtime_must_not_create (id integer)' >/dev/null 2>&1; then
+    die 'runtime role unexpectedly created a table in the disposable database'
+  fi
+  if runtime_psql "$DISPOSABLE_DATABASE" -q -c "INSERT INTO remoteops.organizations (id, display_name) VALUES ('33333333-3333-4333-8333-333333333333', 'Runtime organization')" >/dev/null 2>&1; then
+    die 'runtime role unexpectedly inserted an organization in the disposable database'
+  fi
+  if runtime_psql "$DISPOSABLE_DATABASE" -q -c "INSERT INTO remoteops.users (id, display_name) VALUES ('44444444-4444-4444-8444-444444444444', 'Runtime user')" >/dev/null 2>&1; then
+    die 'runtime role unexpectedly inserted a user in the disposable database'
+  fi
+  if runtime_psql "$DISPOSABLE_DATABASE" -q -c "INSERT INTO remoteops.organization_memberships (organization_id, user_id) VALUES ('11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222')" >/dev/null 2>&1; then
+    die 'runtime role unexpectedly inserted an organization membership in the disposable database'
+  fi
+  if runtime_psql "$DISPOSABLE_DATABASE" -q -c "INSERT INTO remoteops.operator_identities (issuer, subject, user_id) VALUES ('https://identity.example.test/tenant', 'runtime-attempt', '22222222-2222-4222-8222-222222222222')" >/dev/null 2>&1; then
+    die 'runtime role unexpectedly inserted an operator identity in the disposable database'
+  fi
+  if runtime_psql "$DISPOSABLE_DATABASE" -q -c 'SELECT remoteops.disposable_runtime_denial_probe()' >/dev/null 2>&1; then
+    die 'runtime role unexpectedly executed a migrator-created function'
+  fi
+}
+
+cmd_test() {
+  require_repository_files
+  collect_migrations
+  require_complete_foundation_state
+  create_disposable_database
+  admin_psql "$DISPOSABLE_DATABASE" -f /workspace/database/prepare-disposable.sql
+  run_upgrade_regression
+  verify_database "$DISPOSABLE_DATABASE"
+  run_migrations "$DISPOSABLE_DATABASE"
+  (( MIGRATIONS_APPLIED == 0 )) || die 'repeat disposable migration was not a no-op'
+  run_migration_execution_regressions
+  run_ledger_prefix_regressions
+  verify_database "$DISPOSABLE_DATABASE"
+  assert_disposable_privilege_boundaries
+  assert_disposable_catalogue_empty
+  run_development_seed_regression
+  info 'Disposable integration database passed provisioning, migration, verification, privilege, and seed assertions.'
+}
+
+# ADR-005: migrations publish no runbooks. The local database may hold the
+# synthetic development runbooks (ADR-005), so this is checked on the fresh
+# disposable database, after every migration and before the seed.
+assert_disposable_catalogue_empty() {
+  local counts
+  counts="$(printf '%s\n' "SELECT (SELECT count(*) FROM remoteops.runbook_operation_registry)::text || '|' || (SELECT count(*) FROM remoteops.runbook_input_contract_registry)::text || '|' || (SELECT count(*) FROM remoteops.runbook_result_contract_registry)::text || '|' || (SELECT count(*) FROM remoteops.runbook_definitions)::text || '|' || (SELECT count(*) FROM remoteops.runbook_versions)::text || '|' || (SELECT count(*) FROM remoteops.runbook_version_eligibility)::text;" | admin_psql "$DISPOSABLE_DATABASE" -At)" || die 'runbook catalogue count query failed'
+  [[ "$counts" == '0|0|0|0|0|0' ]] || die "migrations published runbook catalogue rows (counts ${counts})"
+}
+
+# Development seed (ADR-011): synthetic organizations, users with roles, sites
+# and assets, plus synthetic runbooks (ADR-005). It runs only after the
+# migration ledger is proven complete.
+apply_development_seed() {
+  local database="$1"
+  local path
+  for path in "$DEVELOPMENT_SEED_FILE" "$DEVELOPMENT_RUNBOOKS_FILE"; do
+    [[ -f "$path" && ! -L "$path" ]] || die 'a development seed file is missing or unsafe'
+  done
+  { emit_ledger_assertion true; cat -- "$DEVELOPMENT_SEED_FILE" "$DEVELOPMENT_RUNBOOKS_FILE"; } | migrator_psql "$database" -q >/dev/null
+}
+
+run_development_seed_regression() {
+  local counts
+  apply_development_seed "$DISPOSABLE_DATABASE"
+  apply_development_seed "$DISPOSABLE_DATABASE"
+  counts="$(printf '%s\n' "SELECT (SELECT count(*) FROM remoteops.organizations WHERE id::text LIKE '5eed0000-%')::text || '|' || (SELECT count(*) FROM remoteops.users WHERE id::text LIKE '5eed0000-%')::text || '|' || (SELECT count(*) FROM remoteops.organization_memberships WHERE user_id::text LIKE '5eed0000-%' AND role = 'administrator')::text || '|' || (SELECT count(*) FROM remoteops.organization_memberships WHERE user_id::text LIKE '5eed0000-%' AND role = 'operator')::text || '|' || (SELECT count(*) FROM remoteops.sites WHERE id::text LIKE '5eed0000-%')::text || '|' || (SELECT count(*) FROM remoteops.assets WHERE id::text LIKE '5eed0000-%')::text || '|' || (SELECT count(*) FROM remoteops.runbook_version_eligibility WHERE runbook_id::text LIKE '5eed0000-%' AND state = 'active')::text;" | admin_psql "$DISPOSABLE_DATABASE" -At)" || die 'development seed regression query failed'
+  [[ "$counts" == '2|4|3|2|3|3|2' ]] || die "development seed is not idempotent or incomplete (counts ${counts})"
+}
+
+cmd_seed() {
+  require_repository_files
+  collect_migrations
+  require_complete_foundation_state
+  apply_development_seed "$DATABASE_NAME"
+  info 'Development seed data is present; existing rows were left unchanged.'
+}
+
+cmd_validate() {
+  cmd_config
+  cmd_health
+  cmd_provision
+  cmd_migrate
+  cmd_migrate
+  cmd_verify
+  cmd_test
+  info 'Database foundation validation completed successfully.'
+}
+
+[[ $# -eq 1 ]] || { usage >&2; exit 2; }
+case "$1" in
+  config) cmd_config ;;
+  health) cmd_health ;;
+  provision) cmd_provision ;;
+  migrate) cmd_migrate ;;
+  verify) cmd_verify ;;
+  seed) cmd_seed ;;
+  test) cmd_test ;;
+  validate) cmd_validate ;;
+  *) usage >&2; exit 2 ;;
+esac

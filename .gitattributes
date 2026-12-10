@@ -1,0 +1,5 @@
+# Store text with LF line endings and check it out with LF on every platform.
+* text=auto eol=lf
+
+# Migration-contract fixture: its lone carriage returns are the test input.
+database/test-fixtures/migration-contract/rejected/cr-hidden-commit.sql -text

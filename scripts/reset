@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+readonly ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
+readonly NORMAL_PROJECT="remoteops-toolchain"
+readonly PROBE_PROJECT="remoteops-toolchain-reset-probe"
+readonly NORMAL_IMAGE="remoteops-toolchain:local"
+readonly PROBE_IMAGE="remoteops-toolchain-reset-probe:local"
+readonly VOLUMES=(pnpm_store)
+declare -Ar VOLUME_RESOURCES=(
+  [pnpm_store]='pnpm-store-cache'
+)
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+[[ $# -eq 1 && "$1" == '--confirm-destructive-reset' ]] || die 'reset requires exactly: ./scripts/dev reset --confirm-destructive-reset'
+
+case "${REMOTEOPS_RESET_TARGET:-}" in
+  '')
+    project="$NORMAL_PROJECT"
+    image="$NORMAL_IMAGE"
+    ;;
+  probe)
+    project="$PROBE_PROJECT"
+    image="$PROBE_IMAGE"
+    ;;
+  *)
+    die 'REMOTEOPS_RESET_TARGET is internal and may only be the literal value probe'
+    ;;
+esac
+
+verify_container() {
+  local container="$1" template
+  template='{{ $labels := .Config.Labels }}{{ if and (eq (index $labels "com.docker.compose.project") "'"$project"'") (eq (index $labels "com.docker.compose.service") "toolchain") (eq (index $labels "io.remoteops.owner") "toolchain") (eq (index $labels "io.remoteops.component") "container-toolchain") }}{{ with index $labels "com.docker.compose.version" }}verified{{ end }}{{ end }}'
+  [[ "$(docker inspect --format "$template" "$container")" == 'verified' ]] || die "refusing reset for container with unexpected ownership labels: ${container}"
+}
+
+verify_volume() {
+  local logical volume labels
+  logical="$1"
+  volume="${project}_${logical}"
+  labels="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.volume"}}|{{index .Labels "io.remoteops.owner"}}|{{index .Labels "io.remoteops.resource"}}' "$volume")"
+  [[ "$labels" == "${project}|${logical}|toolchain|${VOLUME_RESOURCES[$logical]}" ]] || die "refusing reset for volume with unexpected labels: ${volume}"
+  printf '%s\n' "$volume"
+}
+
+verify_image() {
+  local labels
+  labels="$(docker image inspect --format '{{index .Config.Labels "io.remoteops.owner"}}|{{index .Config.Labels "io.remoteops.component"}}' "$image")"
+  [[ "$labels" == 'toolchain|container-toolchain' ]] || die "refusing reset for image with unexpected ownership labels: ${image}"
+}
+
+verify_network() {
+  local network="${project}_default" labels
+  labels="$(docker network inspect --format '{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.network"}}|{{index .Labels "io.remoteops.owner"}}|{{index .Labels "io.remoteops.resource"}}' "$network")"
+  [[ "$labels" == "${project}|default|toolchain|default-network" ]] || die "refusing reset for network with unexpected labels: ${network}"
+  printf '%s\n' "$network"
+}
+
+mapfile -t containers < <(docker ps --all --quiet --filter "label=com.docker.compose.project=${project}" --filter 'label=com.docker.compose.service=toolchain')
+verified_containers=()
+for container in "${containers[@]}"; do
+  [[ -n "$container" ]] || continue
+  verify_container "$container"
+  verified_containers+=("$container")
+done
+
+verified_volumes=()
+for logical in "${VOLUMES[@]}"; do
+  volume="${project}_${logical}"
+  if docker volume inspect "$volume" >/dev/null 2>&1; then
+    verified_volumes+=("$(verify_volume "$logical")")
+  fi
+done
+
+remove_image=false
+if docker image inspect "$image" >/dev/null 2>&1; then
+  verify_image
+  remove_image=true
+fi
+
+verified_network=''
+if docker network inspect "${project}_default" >/dev/null 2>&1; then
+  verified_network="$(verify_network)"
+fi
+
+printf 'Destructive reset targets for project %s:\n' "$project"
+if ((${#verified_containers[@]})); then printf '  container %s\n' "${verified_containers[@]}"; fi
+if ((${#verified_volumes[@]})); then printf '  volume %s\n' "${verified_volumes[@]}"; fi
+if "$remove_image"; then printf '  image %s\n' "$image"; fi
+if [[ -n "$verified_network" ]]; then printf '  network %s\n' "$verified_network"; fi
+if ((${#verified_containers[@]} == 0 && ${#verified_volumes[@]} == 0)) && ! "$remove_image" && [[ -z "$verified_network" ]]; then
+  printf '  no matching RemoteOps-owned resources exist.\n'
+fi
+
+for container in "${verified_containers[@]}"; do docker rm -f "$container" >/dev/null; done
+for volume in "${verified_volumes[@]}"; do docker volume rm "$volume" >/dev/null; done
+if "$remove_image"; then docker image rm "$image" >/dev/null; fi
+if [[ -n "$verified_network" ]]; then docker network rm "$verified_network" >/dev/null; fi
+
+printf 'Destructive reset completed for only the verified RemoteOps toolchain resources above.\n'

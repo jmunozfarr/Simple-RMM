@@ -1,0 +1,4 @@
+{{- /* One fingerprint per finding (commit:file:rule:line), as .gitleaksignore takes them. Never the secret, its line, the author or the email address. */ -}}
+{{- range . -}}
+finding: {{ .Fingerprint }}
+{{ end -}}

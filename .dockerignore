@@ -1,0 +1,33 @@
+# Version control
+.git/
+.gitignore
+
+# Secrets and local environment
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Dependencies and build output
+node_modules/
+.pnpm-store/
+dist/
+dist-contract/
+
+# Logs
+*.log
+
+# Editors
+.idea/
+.vscode/
+
+# Agent and project-management files
+tasks/
+CLAUDE.md
+.claude/
+
+# General documentation
+docs/
+README.md

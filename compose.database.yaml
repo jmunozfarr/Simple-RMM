@@ -1,0 +1,120 @@
+name: remoteops-database
+
+x-workspace: &workspace
+  type: bind
+  source: .
+  target: /workspace
+  read_only: true
+  bind:
+    create_host_path: false
+
+# ADR-011: the bootstrap and role passwords live in Docker named volumes that
+# `./scripts/infra` and `./scripts/database provision` create and label; each
+# client mounts only the ones it needs, read-only.
+x-bootstrap-password: &bootstrap-password
+  type: volume
+  source: postgres_bootstrap
+  target: /run/secrets/postgres-bootstrap
+  read_only: true
+  volume:
+    nocopy: true
+
+x-migrator-password: &migrator-password
+  type: volume
+  source: migrator_password
+  target: /run/secrets/database-migrator
+  read_only: true
+  volume:
+    nocopy: true
+
+x-runtime-password: &runtime-password
+  type: volume
+  source: runtime_password
+  target: /run/secrets/database-runtime
+  read_only: true
+  volume:
+    nocopy: true
+
+x-client-common: &client-common
+  image: postgres:18.4-bookworm@sha256:d9c83446333daec3f0588cc709adb80c26090b7f9f0f7ec8d43c243385d79818
+  pull_policy: never
+  init: true
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 64
+  user: "${REMOTEOPS_DATABASE_CLIENT_UID:?The database dispatcher must provide the controlled client UID.}:${REMOTEOPS_DATABASE_CLIENT_GID:?The database dispatcher must provide the controlled client GID.}"
+  working_dir: /workspace
+  entrypoint:
+    - /workspace/database/client-entrypoint.sh
+  environment:
+    HOME: /tmp/client-home
+    PGHOST: postgres
+    PGPORT: "5432"
+    PGDATABASE: "${REMOTEOPS_DATABASE_NAME:?The database dispatcher must provide the controlled database name.}"
+    PGUSER: "${REMOTEOPS_DATABASE_USER:?The database dispatcher must provide the controlled database user.}"
+    REMOTEOPS_DATABASE_USER: "${REMOTEOPS_DATABASE_USER:?The database dispatcher must provide the controlled database user.}"
+    REMOTEOPS_DATABASE_SECRET_FILE: "${REMOTEOPS_DATABASE_SECRET_FILE:?The database dispatcher must provide the controlled credential file target.}"
+  networks:
+    - database
+  tmpfs:
+    - /tmp:mode=1777,noexec,nosuid,nodev,size=64m
+  volumes:
+    - *workspace
+
+services:
+  admin-client:
+    <<: *client-common
+    labels:
+      io.remoteops.owner: database-foundation
+      io.remoteops.component: bootstrap-admin-client
+    volumes:
+      - *workspace
+      - *bootstrap-password
+
+  provisioner:
+    <<: *client-common
+    labels:
+      io.remoteops.owner: database-foundation
+      io.remoteops.component: provisioner
+    volumes:
+      - *workspace
+      - *bootstrap-password
+      - *migrator-password
+      - *runtime-password
+
+  migrator:
+    <<: *client-common
+    labels:
+      io.remoteops.owner: database-foundation
+      io.remoteops.component: migrator
+    volumes:
+      - *workspace
+      - *migrator-password
+
+  runtime-smoke:
+    <<: *client-common
+    labels:
+      io.remoteops.owner: database-foundation
+      io.remoteops.component: runtime-smoke
+    volumes:
+      - *workspace
+      - *runtime-password
+
+volumes:
+  postgres_bootstrap:
+    external: true
+    name: remoteops-secret-postgres-bootstrap
+  migrator_password:
+    external: true
+    name: remoteops-secret-database-migrator
+  runtime_password:
+    external: true
+    name: remoteops-secret-database-runtime
+
+networks:
+  database:
+    external: true
+    name: "${REMOTEOPS_DATABASE_NETWORK_NAME:?The database dispatcher must provide the controlled database network name.}"

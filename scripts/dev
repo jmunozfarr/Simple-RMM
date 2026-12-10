@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+readonly ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
+readonly PROJECT="remoteops-toolchain"
+readonly TOOLCHAIN_IMAGE="remoteops-toolchain:local"
+readonly ENV_FILE="${ROOT}/.env"
+readonly SECRET_SCAN_PROJECT="remoteops-secret-scan"
+readonly SECRET_SCAN_COMPOSE_FILE="${ROOT}/compose.secret-scan.yaml"
+# gitleaks 8.30.1 (MIT), its official image pinned by digest, as in the Compose file.
+readonly SECRET_SCAN_IMAGE="ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
+readonly CHECK_COMPOSE_HELPER="${ROOT}/scripts/lib/check-compose.sh"
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+local_identity() {
+  local uid gid
+  uid="$(id -u)"
+  gid="$(id -g)"
+  [[ "$uid" =~ ^[1-9][0-9]*$ ]] || die 'invoking UID must be a positive decimal numeric ID'
+  [[ "$gid" =~ ^[1-9][0-9]*$ ]] || die 'invoking GID must be a positive decimal numeric ID'
+  printf '%s:%s\n' "$uid" "$gid"
+}
+
+write_identity_file() {
+  local identity uid gid temporary
+  identity="$(local_identity)"
+  uid="${identity%%:*}"
+  gid="${identity##*:}"
+  temporary="$(mktemp "${ROOT}/.env.tmp.XXXXXX")"
+  trap 'rm -f -- "$temporary"' RETURN
+  umask 077
+  printf 'LOCAL_UID=%s\nLOCAL_GID=%s\n' "$uid" "$gid" >"$temporary"
+  mv -f -- "$temporary" "$ENV_FILE"
+  trap - RETURN
+}
+
+ensure_identity_file() {
+  local identity uid gid expected actual
+  identity="$(local_identity)"
+  uid="${identity%%:*}"
+  gid="${identity##*:}"
+  expected=$'LOCAL_UID='"${uid}"$'\nLOCAL_GID='"${gid}"
+  actual=''
+  [[ -f "$ENV_FILE" ]] && actual="$(<"$ENV_FILE")"
+  if [[ "$actual" != "$expected" ]]; then
+    write_identity_file
+  fi
+}
+
+compose() {
+  env \
+    -u COMPOSE_FILE \
+    -u COMPOSE_PROJECT_NAME \
+    -u COMPOSE_PROFILES \
+    -u COMPOSE_PATH_SEPARATOR \
+    -u LOCAL_UID \
+    -u LOCAL_GID \
+    REMOTEOPS_TOOLCHAIN_IMAGE="$TOOLCHAIN_IMAGE" \
+    docker compose \
+      --project-name "$PROJECT" \
+      --project-directory "$ROOT" \
+      --env-file "$ENV_FILE" \
+      -f "$ROOT/compose.yaml" \
+      "$@"
+}
+
+secret_scan_compose() {
+  env -i \
+    PATH="$PATH" \
+    HOME="$HOME" \
+    REMOTEOPS_SECRET_SCAN_UID="$ACCOUNT_UID" \
+    REMOTEOPS_SECRET_SCAN_GID="$ACCOUNT_GID" \
+    docker compose \
+      --progress quiet \
+      --project-name "$SECRET_SCAN_PROJECT" \
+      --project-directory "$ROOT" \
+      --env-file /dev/null \
+      -f "$SECRET_SCAN_COMPOSE_FILE" \
+      "$@"
+}
+
+# Scans every commit of every branch for secrets, in a container that only
+# reads the repository and has no network. Prints the fingerprint of each
+# finding that .gitleaksignore does not list, and then fails.
+cmd_secret_scan() {
+  local identity status=0
+  identity="$(local_identity)"
+  ACCOUNT_UID="${identity%%:*}"
+  ACCOUNT_GID="${identity##*:}"
+  CHECK_COMPOSE_IMAGES=("$SECRET_SCAN_IMAGE")
+  [[ -f "$CHECK_COMPOSE_HELPER" && ! -L "$CHECK_COMPOSE_HELPER" ]] || die 'the Compose check helper is unavailable or unsafe'
+  if ! source "$CHECK_COMPOSE_HELPER" 2>/dev/null; then
+    die 'the Compose check helper is unavailable or unsafe'
+  fi
+  docker image inspect "$TOOLCHAIN_IMAGE" >/dev/null 2>&1 || die 'the toolchain image is missing; run ./scripts/dev build'
+  check_compose "$SECRET_SCAN_COMPOSE_FILE" secret_scan_compose
+  if ! docker image inspect "$SECRET_SCAN_IMAGE" >/dev/null 2>&1; then
+    docker pull --quiet "$SECRET_SCAN_IMAGE" >/dev/null || die 'unable to pull the pinned gitleaks image'
+  fi
+  secret_scan_compose run --rm --no-deps -T gitleaks || status=$?
+  secret_scan_compose down >/dev/null 2>&1 || die 'unable to remove the secret scan network'
+  return "$status"
+}
+
+runtime_prelude() {
+  printf '%s' 'umask 077; mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"; chmod 700 "$HOME" "$XDG_CONFIG_HOME"'
+}
+
+cache_guard() {
+  printf '%s' 'for cache in /pnpm-store; do owner="$(stat -c %u:%g "$cache")"; expected="$(id -u):$(id -g)"; if [ "$owner" != "$expected" ] || [ ! -w "$cache" ]; then echo "cache ownership mismatch at $cache ($owner; expected $expected). The cache may belong to a previous host identity. Follow the documented recovery sequence: ./scripts/dev config; ./scripts/dev reset --confirm-destructive-reset; ./scripts/dev build; ./scripts/dev versions; ./scripts/dev validate. Reset is destructive to toolchain caches and must precede the definitive rebuild." >&2; exit 1; fi; done'
+}
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/dev <command>
+
+Commands:
+  config
+  build
+  versions
+  shell
+  up               start the local development control plane (ADR-011)
+  down             stop it and PostgreSQL, keeping data
+  logs             print its log, for example to look up an error page's reference
+  simulate-device  enroll a simulated device with registration material from stdin
+  demo             up, then a simulated device on each seeded asset and sample activity (ADR-011)
+  browser-test [chromium|firefox|webkit]
+                   keyboard and accessibility tests against the running console (ADR-008)
+  screenshots      the README's screenshots of the console, from the running demo
+  secret-scan      scan every commit for secrets with gitleaks (ADR-011)
+  validate
+  clean
+  reset --confirm-destructive-reset
+EOF
+}
+
+[[ $# -ge 1 ]] || { usage; exit 2; }
+command="$1"
+shift
+
+case "$command" in
+  config)
+    [[ $# -eq 0 ]] || die 'config accepts no arguments'
+    write_identity_file
+    compose config --quiet
+    identity="$(local_identity)"
+    printf 'Configured LOCAL_UID=%s and LOCAL_GID=%s in %s. If identity changed, reset old toolchain resources before the definitive rebuild; see the documented recovery sequence.\n' \
+      "${identity%%:*}" "${identity##*:}" "$ENV_FILE"
+    ;;
+  build)
+    [[ $# -eq 0 ]] || die 'build accepts no arguments'
+    ensure_identity_file
+    compose build toolchain
+    compose run --rm --no-deps toolchain bash -c "$(runtime_prelude); $(cache_guard); node --version >/dev/null; pnpm --version >/dev/null; git --version >/dev/null; bash --version >/dev/null"
+    printf 'Built the pinned toolchain image and initialized the declared cache volumes.\n'
+    ;;
+  versions)
+    [[ $# -eq 0 ]] || die 'versions accepts no arguments'
+    ensure_identity_file
+    node_version="$(compose run --rm --no-deps toolchain bash -c "$(runtime_prelude); $(cache_guard); node --version")"
+    pnpm_version="$(compose run --rm --no-deps toolchain bash -c "$(runtime_prelude); $(cache_guard); pnpm --version")"
+    printf 'Node.js: %s\npnpm: %s\n' "$node_version" "$pnpm_version"
+    [[ "$node_version" == 'v24.18.0' ]] || die "Node.js version drift: expected v24.18.0, got ${node_version}"
+    [[ "$pnpm_version" == '11.10.0' ]] || die "pnpm version drift: expected 11.10.0, got ${pnpm_version}"
+    ;;
+  shell)
+    [[ $# -eq 0 ]] || die 'shell accepts no arguments'
+    ensure_identity_file
+    exec env \
+      -u COMPOSE_FILE \
+      -u COMPOSE_PROJECT_NAME \
+      -u COMPOSE_PROFILES \
+      -u COMPOSE_PATH_SEPARATOR \
+      -u LOCAL_UID \
+      -u LOCAL_GID \
+      REMOTEOPS_TOOLCHAIN_IMAGE="$TOOLCHAIN_IMAGE" \
+      docker compose \
+        --project-name "$PROJECT" \
+        --project-directory "$ROOT" \
+        --env-file "$ENV_FILE" \
+        -f "$ROOT/compose.yaml" \
+        run --rm --no-deps toolchain bash -c "$(runtime_prelude); $(cache_guard); exec bash"
+    ;;
+  up)
+    # ADR-011: the existing non-destructive steps, in order. Provisioning steps
+    # only create what is missing and otherwise validate what exists.
+    [[ $# -eq 0 ]] || die 'up accepts no arguments'
+    "$ROOT/scripts/dev" config
+    if ! docker image inspect "$TOOLCHAIN_IMAGE" >/dev/null 2>&1; then
+      "$ROOT/scripts/dev" build
+    fi
+    "$ROOT/scripts/control-plane" provision-device-verifier-pepper
+    "$ROOT/scripts/control-plane" provision-heartbeat-certificates
+    "$ROOT/scripts/control-plane" install
+    "$ROOT/scripts/infra" start
+    "$ROOT/scripts/database" provision
+    "$ROOT/scripts/database" migrate
+    "$ROOT/scripts/database" seed
+    exec "$ROOT/scripts/control-plane" development-start
+    ;;
+  down)
+    [[ $# -eq 0 ]] || die 'down accepts no arguments'
+    "$ROOT/scripts/control-plane" development-stop
+    exec "$ROOT/scripts/infra" stop
+    ;;
+  logs)
+    [[ $# -eq 0 ]] || die 'logs accepts no arguments'
+    exec "$ROOT/scripts/control-plane" development-logs
+    ;;
+  simulate-device)
+    [[ $# -eq 0 ]] || die 'simulate-device accepts no arguments'
+    exec "$ROOT/scripts/control-plane" development-simulate-device
+    ;;
+  demo)
+    [[ $# -eq 0 ]] || die 'demo accepts no arguments'
+    "$ROOT/scripts/dev" up
+    exec "$ROOT/scripts/control-plane" development-demo
+    ;;
+  browser-test)
+    [[ $# -le 1 ]] || die 'browser-test accepts at most one browser name'
+    exec "$ROOT/scripts/control-plane" development-browser-test "$@"
+    ;;
+  screenshots)
+    [[ $# -eq 0 ]] || die 'screenshots accepts no arguments'
+    exec "$ROOT/scripts/control-plane" development-screenshots
+    ;;
+  secret-scan)
+    [[ $# -eq 0 ]] || die 'secret-scan accepts no arguments'
+    cmd_secret_scan
+    ;;
+  validate|clean|reset)
+    ensure_identity_file
+    exec "$ROOT/scripts/$command" "$@"
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

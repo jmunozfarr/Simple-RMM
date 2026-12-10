@@ -1,0 +1,72 @@
+services:
+  fixture-setup:
+    image: "${REMOTEOPS_TOOLCHAIN_IMAGE:?The heartbeat contract setup dispatcher must provide the pinned toolchain image.}"
+    pull_policy: never
+    init: true
+    read_only: true
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: "0.5"
+    user: "${REMOTEOPS_CONTROL_PLANE_UID:?The heartbeat contract setup dispatcher must provide the caller UID.}:${REMOTEOPS_CONTROL_PLANE_GID:?The heartbeat contract setup dispatcher must provide the caller GID.}"
+    working_dir: /workspace
+    command:
+      - node
+      - apps/control-plane/dist-contract/test/heartbeat-contract/contract.js
+      - setup
+    environment:
+      HOME: /run/fixture-setup/home
+      XDG_CONFIG_HOME: /run/fixture-setup/home/.config
+      XDG_CACHE_HOME: /tmp/fixture-setup-cache
+      REMOTEOPS_RUNTIME_DATABASE_HOST: postgres
+      REMOTEOPS_RUNTIME_DATABASE_PORT: "5432"
+      REMOTEOPS_RUNTIME_DATABASE_NAME: "${REMOTEOPS_HEARTBEAT_DATABASE_NAME:?The heartbeat contract setup dispatcher must provide the selected database name.}"
+      REMOTEOPS_RUNTIME_DATABASE_USER: remoteops_runtime
+      REMOTEOPS_RUNTIME_DATABASE_SECRET_FILE: /run/secrets/database-runtime/password
+      REMOTEOPS_MIGRATOR_DATABASE_HOST: postgres
+      REMOTEOPS_MIGRATOR_DATABASE_PORT: "5432"
+      REMOTEOPS_MIGRATOR_DATABASE_NAME: "${REMOTEOPS_HEARTBEAT_DATABASE_NAME:?The heartbeat contract setup dispatcher must provide the selected database name.}"
+      REMOTEOPS_MIGRATOR_DATABASE_USER: remoteops_migrator
+      REMOTEOPS_MIGRATOR_DATABASE_SECRET_FILE: /run/secrets/database-migrator/password
+    networks:
+      - database
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=64m
+      - /run/fixture-setup:mode=1777,noexec,nosuid,nodev,size=64m
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${REMOTEOPS_HEARTBEAT_CONTRACT_FIXTURE_OUTPUT_DIRECTORY:?The heartbeat contract setup dispatcher must provide the exact fixture credential-output directory.}
+        target: /output
+        bind:
+          create_host_path: false
+      - type: volume
+        source: runtime_password
+        target: /run/secrets/database-runtime
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: migrator_password
+        target: /run/secrets/database-migrator
+        read_only: true
+        volume:
+          nocopy: true
+    secrets:
+      - source: device_verifier_pepper
+        target: /run/secrets/device-verifier-pepper/pepper-v1
+
+# ADR-011: only this one-shot setup mounts the migrator password volume.
+volumes:
+  migrator_password:
+    external: true
+    name: remoteops-secret-database-migrator

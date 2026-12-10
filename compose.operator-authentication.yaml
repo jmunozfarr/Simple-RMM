@@ -1,0 +1,22 @@
+services:
+  control-plane:
+    environment:
+      REMOTEOPS_OPERATOR_EXTERNAL_ORIGIN: "${REMOTEOPS_OPERATOR_EXTERNAL_ORIGIN:?The operator authentication overlay requires the trusted external origin.}"
+      REMOTEOPS_OPERATOR_OIDC_ISSUER: "${REMOTEOPS_OPERATOR_OIDC_ISSUER:?The operator authentication overlay requires the exact issuer.}"
+      REMOTEOPS_OPERATOR_OIDC_CLIENT_ID: "${REMOTEOPS_OPERATOR_OIDC_CLIENT_ID:?The operator authentication overlay requires the client ID.}"
+      REMOTEOPS_OPERATOR_OIDC_CLIENT_SECRET_FILE: /run/secrets/operator-oidc-client/client-secret
+      REMOTEOPS_OPERATOR_OIDC_REQUIRED_MFA_ACR: "${REMOTEOPS_OPERATOR_OIDC_REQUIRED_MFA_ACR:?The operator authentication overlay requires the exact MFA ACR.}"
+    # ADR-011: the client secret, read-only, from the volume that
+    # `./scripts/control-plane import-operator-oidc-client-secret` fills.
+    volumes:
+      - type: volume
+        source: operator_oidc_client
+        target: /run/secrets/operator-oidc-client
+        read_only: true
+        volume:
+          nocopy: true
+
+volumes:
+  operator_oidc_client:
+    external: true
+    name: remoteops-secret-operator-oidc-client

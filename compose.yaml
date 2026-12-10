@@ -1,0 +1,63 @@
+name: remoteops-toolchain
+
+services:
+  toolchain:
+    image: "${REMOTEOPS_TOOLCHAIN_IMAGE:-remoteops-toolchain:local}"
+    pull_policy: never
+    build:
+      context: .
+      dockerfile: docker/toolchain/Dockerfile
+      args:
+        LOCAL_UID: "${LOCAL_UID:?Run ./scripts/dev config first.}"
+        LOCAL_GID: "${LOCAL_GID:?Run ./scripts/dev config first.}"
+    user: "${LOCAL_UID}:${LOCAL_GID}"
+    working_dir: /workspace
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    labels:
+      io.remoteops.owner: toolchain
+      io.remoteops.component: container-toolchain
+    environment:
+      HOME: /run/toolchain/home
+      XDG_CONFIG_HOME: /run/toolchain/home/.config
+      XDG_CACHE_HOME: /tmp/toolchain-cache
+      npm_config_store_dir: /pnpm-store
+    command:
+      - bash
+      - -c
+      - exit 0
+    tmpfs:
+      - /tmp:mode=1777
+      - /run/toolchain:mode=1777
+    networks:
+      - default
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: volume
+        source: pnpm_store
+        target: /pnpm-store
+        read_only: false
+        volume:
+          nocopy: false
+
+volumes:
+  pnpm_store:
+    labels:
+      io.remoteops.owner: toolchain
+      io.remoteops.resource: pnpm-store-cache
+
+networks:
+  default:
+    labels:
+      io.remoteops.owner: toolchain
+      io.remoteops.resource: default-network

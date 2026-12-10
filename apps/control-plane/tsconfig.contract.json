@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": "dist-contract",
+    "rootDir": ".",
+    "sourceMap": true,
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts", "test/heartbeat-contract/**/*.ts", "test/device-load/**/*.ts"],
+  "exclude": ["dist", "dist-contract", "node_modules"]
+}

@@ -1,0 +1,148 @@
+name: remoteops-heartbeat
+
+services:
+  control-plane:
+    image: "${REMOTEOPS_TOOLCHAIN_IMAGE:?The control-plane dispatcher must provide the pinned toolchain image.}"
+    pull_policy: never
+    init: true
+    read_only: true
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: "1.0"
+    user: "${REMOTEOPS_CONTROL_PLANE_UID:?The heartbeat dispatcher must provide the caller UID.}:${REMOTEOPS_CONTROL_PLANE_GID:?The heartbeat dispatcher must provide the caller GID.}"
+    working_dir: /workspace
+    command:
+      - node
+      - apps/control-plane/dist/server.js
+    environment:
+      HOME: /run/control-plane/home
+      XDG_CONFIG_HOME: /run/control-plane/home/.config
+      XDG_CACHE_HOME: /tmp/control-plane-cache
+      REMOTEOPS_RUNTIME_DATABASE_HOST: postgres
+      REMOTEOPS_RUNTIME_DATABASE_PORT: "5432"
+      REMOTEOPS_RUNTIME_DATABASE_NAME: "${REMOTEOPS_HEARTBEAT_DATABASE_NAME:?The heartbeat dispatcher must provide the selected database name.}"
+      REMOTEOPS_RUNTIME_DATABASE_USER: remoteops_runtime
+      REMOTEOPS_RUNTIME_DATABASE_SECRET_FILE: /run/secrets/database-runtime/password
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          const net = require("node:net"); const socket = net.createConnection({ host: "127.0.0.1", port: 8443 }); const fail = () => process.exit(1); socket.setTimeout(1000, fail); socket.once("error", fail); socket.once("connect", () => socket.end());
+      interval: 1s
+      timeout: 2s
+      retries: 30
+      start_period: 1s
+    networks:
+      - heartbeat
+      - database
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=64m
+      - /run/control-plane:mode=1777,noexec,nosuid,nodev,size=64m
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: heartbeat_tls_server
+        target: /run/secrets/heartbeat-tls-server
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: runtime_password
+        target: /run/secrets/database-runtime
+        read_only: true
+        volume:
+          nocopy: true
+    secrets:
+      - source: device_verifier_pepper
+        target: /run/secrets/device-verifier-pepper/pepper-v1
+
+  device-simulator:
+    image: "${REMOTEOPS_TOOLCHAIN_IMAGE:?The control-plane dispatcher must provide the pinned toolchain image.}"
+    pull_policy: never
+    init: true
+    read_only: true
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    # ADR-009: `./scripts/control-plane device-load` drives up to 2,000
+    # simulated devices from this service, so the client must not be the
+    # bottleneck it measures.
+    mem_limit: 512m
+    cpus: "2.0"
+    user: "${REMOTEOPS_CONTROL_PLANE_UID:?The heartbeat dispatcher must provide the caller UID.}:${REMOTEOPS_CONTROL_PLANE_GID:?The heartbeat dispatcher must provide the caller GID.}"
+    working_dir: /workspace
+    command:
+      - node
+      - apps/control-plane/dist/device-heartbeat/simulator.js
+    environment:
+      HOME: /run/device-simulator/home
+      XDG_CONFIG_HOME: /run/device-simulator/home/.config
+      XDG_CACHE_HOME: /tmp/device-simulator-cache
+      REMOTEOPS_HEARTBEAT_CONTRACT_DEVICE_ID: "${REMOTEOPS_HEARTBEAT_CONTRACT_DEVICE_ID:-}"
+    depends_on:
+      control-plane:
+        condition: service_healthy
+        required: true
+    networks:
+      - heartbeat
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=32m
+      - /run/device-simulator:mode=1777,noexec,nosuid,nodev,size=32m
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: heartbeat_tls_ca
+        target: /run/secrets/heartbeat-tls-ca
+        read_only: true
+        volume:
+          nocopy: true
+    secrets:
+      - source: device_credential
+        target: device-credential
+
+secrets:
+  device_verifier_pepper:
+    file: ${REMOTEOPS_DEVICE_VERIFIER_PEPPER_FILE:?The heartbeat dispatcher must provide the validated verifier pepper path.}
+  device_credential:
+    file: ${REMOTEOPS_DEVICE_SIMULATOR_CREDENTIAL_FILE:?The heartbeat dispatcher must provide the validated simulator credential path.}
+
+# ADR-011: the TLS bundle and the runtime password live in Docker named
+# volumes that `./scripts/control-plane` and `./scripts/database` create and
+# label. They are external, so `down --volumes` never removes them.
+volumes:
+  runtime_password:
+    external: true
+    name: remoteops-secret-database-runtime
+  heartbeat_tls_server:
+    external: true
+    name: remoteops-secret-heartbeat-tls-server
+  heartbeat_tls_ca:
+    external: true
+    name: remoteops-heartbeat-tls-ca
+
+networks:
+  heartbeat:
+    internal: true
+  database:
+    external: true
+    name: "${REMOTEOPS_DATABASE_NETWORK_NAME:?The heartbeat dispatcher must provide the external database network name.}"
